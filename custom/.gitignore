@@ -1,1 +1,8 @@
-*out/
+# Ignore everything in here by default ...
+*
+
+# ... except these to ensure we do track (only) the example files
+!example/*
+!Makefile
+!.gitignore
+!README.nd
