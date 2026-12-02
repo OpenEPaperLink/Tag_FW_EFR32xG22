@@ -1,6 +1,7 @@
 ## Custom builds
 
 Each subdirectory under this directory contains a custom EFR32 build.
+Note that the way the custom build support is set up is relying on internal structures and functions of the base FW. Should the base FW change in a way that breaks custom build support, anyone using the custom build support is responsible for fixing their own builds to accomodate the changes in the base FW.
 
 ## Build requirements
 
