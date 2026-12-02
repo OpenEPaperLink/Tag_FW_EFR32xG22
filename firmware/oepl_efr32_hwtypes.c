@@ -544,6 +544,8 @@ bool oepl_efr32xg22_get_displayparams(oepl_efr32xg22_displayparams_t* displaypar
         break;
       case 0x2A:
         // 4.3" BWRY
+      case 0x22:
+        // 4.3" BWRY, EL043F5C4C, newer ctrltype revision
         displayparams->ctrl = CTRL_INTERLEAVED;
         break;
       default:
