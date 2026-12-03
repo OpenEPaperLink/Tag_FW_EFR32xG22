@@ -44,7 +44,7 @@ else
   sed -i 's/SL_IOSTREAM_EUSART_EUART_DEBUG_RESTRICT_ENERGY_MODE_TO_ALLOW_RECEPTION    1/SL_IOSTREAM_EUSART_EUART_DEBUG_RESTRICT_ENERGY_MODE_TO_ALLOW_RECEPTION    0/' config/sl_iostream_eusart_euart_debug_config.h
 fi
 
-env C_DEFS=-DGIT_COMMIT_ID=\\\"${GIT_VERSION#tags/releases/}\\\" make -f EFR32xG22_OEPL.Makefile -j8
+env C_DEFS=-DGIT_COMMIT_ID=\\\"${GIT_VERSION#tags/releases/}\\\" make -f EFR32xG22_OEPL.Makefile -j$(nproc --all)
 retVal=$?
 if [ $retVal -ne 0 ]; then
     echo "Error building firmware"

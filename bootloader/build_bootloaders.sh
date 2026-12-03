@@ -34,7 +34,7 @@ cp ../btl_storage_spiflash_sfdp_patched.c gecko_sdk_4.4.1/platform/bootloader/st
 # Any failure aborts the whole build, so a variant that fails to compile can
 # never end up with a stale copy of the previously built variant's binary.
 build_bootloader_variant() {
-  env C_DEFS=-DBTL_TYPE_$1 make -f EFR32_SPIF_SingleSlot_BTL.Makefile -j8
+  env C_DEFS=-DBTL_TYPE_$1 make -f EFR32_SPIF_SingleSlot_BTL.Makefile -j$(nproc --all)
   retVal=$?
   if [ $retVal -ne 0 ]; then
       echo "Error building bootloader variant $1"
