@@ -11,6 +11,7 @@ RUN \
        git \
        git-lfs \
        jq \
+       libdbus-1-3 \
        yq \
        libgl1 \
        make \
@@ -22,22 +23,46 @@ RUN \
        unzip \
        xz-utils
 
-# Install Simplicity Commander (unfortunately no stable URL available, this
-# is known to be working with Commander_linux_x86_64_1v15p0b1306.tar.bz).
+# Install Simplicity Commander from the versioned Simplicity Studio update site
+# (the unversioned www.silabs.com download refuses scripted access with a 403),
+# checked against a known SHA-256. Extracts to /opt/commander.
+ARG COMMANDER_VERSION="1.25.0"
+ARG COMMANDER_FILE="Commander_linux_x86_64_1v25p0b1995.tar.bz"
+ARG COMMANDER_SHA256="956ae8e9e1600e492e1c4e57d271941ebf83bde6bfe23530a4e09ea300fdea32"
 RUN \
-    curl -O https://www.silabs.com/documents/login/software/SimplicityCommander-Linux.zip \
-    && unzip SimplicityCommander-Linux.zip \
-    && tar -C /opt -xjf SimplicityCommander-Linux/Commander_linux_x86_64_*.tar.bz \
-    && rm -r SimplicityCommander-Linux \
-    && rm SimplicityCommander-Linux.zip
+    curl -fL -o commander.tar.bz \
+       "https://updates.silabs.com/studio/v6/updates/update_site/archives/commander/${COMMANDER_VERSION}/${COMMANDER_FILE}" \
+    && echo "${COMMANDER_SHA256}  commander.tar.bz" | sha256sum -c - \
+    && tar -C /opt -xjf commander.tar.bz \
+    && test -x /opt/commander/commander \
+    && rm commander.tar.bz
 
 ENV PATH="$PATH:/opt/commander"
 
-# Install Silicon Labs Configurator (slc)
+# Install Silicon Labs Configurator (slc) from the versioned Simplicity Studio
+# update site, checked against a known SHA-256.
+ARG SLC_CLI_VERSION="6.0.22"
+ARG SLC_CLI_SHA256="f05e078b369d7e7dbfa31bdd2ad8edf61f04a9291393deab4702137639ba7d19"
 RUN \
-    curl -O https://www.silabs.com/documents/login/software/slc_cli_linux.zip \
-    && unzip -d /opt slc_cli_linux.zip \
+    curl -fL -o slc_cli_linux.zip \
+       "https://updates.silabs.com/studio/v6/updates/update_site/archives/slc-cli/${SLC_CLI_VERSION}/slc-cli.linux.gtk.x86_64.zip" \
+    && echo "${SLC_CLI_SHA256}  slc_cli_linux.zip" | sha256sum -c - \
+    && unzip -q -d /opt slc_cli_linux.zip \
     && rm slc_cli_linux.zip
+
+# slc 6 no longer bundles its Python adapter pack (slc 5 shipped it under
+# developer/adapter_packs/python). Without it the SDK's template generators and
+# the radio configurator (rail_config.c) fail. Install it where slc looks for it.
+ARG SLC_PYTHON_VERSION="3.10.3"
+ARG SLC_PYTHON_SHA256="26f56b1cfa05b2b3b7dafb2c2a5e3c19498389c34dfe68be800f71f476c86363"
+RUN \
+    curl -fL -o slc_python.zip \
+       "https://updates.silabs.com/studio/v6/updates/update_site/archives/python/${SLC_PYTHON_VERSION}/python.${SLC_PYTHON_VERSION}.gtk.linux.x86_64.zip" \
+    && echo "${SLC_PYTHON_SHA256}  slc_python.zip" | sha256sum -c - \
+    && mkdir -p /opt/slc_cli/bin/slc-cli/developer/adapter_packs \
+    && unzip -q -d /opt/slc_cli/bin/slc-cli/developer/adapter_packs slc_python.zip \
+    && test -f /opt/slc_cli/bin/slc-cli/developer/adapter_packs/python/apack.json \
+    && rm slc_python.zip
 
 ENV PATH="$PATH:/opt/slc_cli"
 
