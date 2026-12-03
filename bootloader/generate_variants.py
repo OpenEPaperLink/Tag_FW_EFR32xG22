@@ -20,123 +20,123 @@ variant_map = [
     },
     {
         "variant_name": "SOLUM_AUTODETECT",
-        "variant_base": "Solum_SPIF_BTL.s37",
+        "variant_base": "SOLUM_SPIF_BTL.s37",
         "variant_idbyte": "0x03"
     },
     {
         "variant_name": "DISPLAYDATA_SUFIFT24PL4A",
-        "variant_base": "Displaydata_SPIF_BTL.s37",
+        "variant_base": "DISPLAYDATA_SPIF_BTL.s37",
         "variant_idbyte": "0x04"
     },
     {
         "variant_name": "DISPLAYDATA_SUFIFT27PL4A",
-        "variant_base": "Displaydata_SPIF_BTL.s37",
+        "variant_base": "DISPLAYDATA_SPIF_BTL.s37",
         "variant_idbyte": "0x05"
     },
     {
         "variant_name": "CUSTOM_9_7",
-        "variant_base": "Custom_SPIF_BTL.s37",
+        "variant_base": "CUSTOM_SPIF_BTL.s37",
         "variant_idbyte": "0x06",
         "optional": 1
     },
     {
         "variant_name": "MODCHIP_HD150",
-        "variant_base": "Modchip_SPIF_BTL.s37",
+        "variant_base": "MODCHIP_SPIF_BTL.s37",
         "variant_idbyte": "0x07"
     },
     {
         "variant_name": "DEVELOPMENT_0",
-        "variant_base": "Development_SPIF_BTL.s37",
+        "variant_base": "DEVELOPMENT_SPIF_BTL.s37",
         "variant_idbyte": "0xF0",
         "optional": 1
     },
     {
         "variant_name": "DEVELOPMENT_1",
-        "variant_base": "Development_SPIF_BTL.s37",
+        "variant_base": "DEVELOPMENT_SPIF_BTL.s37",
         "variant_idbyte": "0xF1",
         "optional": 1
     },
     {
         "variant_name": "DEVELOPMENT_2",
-        "variant_base": "Development_SPIF_BTL.s37",
+        "variant_base": "DEVELOPMENT_SPIF_BTL.s37",
         "variant_idbyte": "0xF2",
         "optional": 1
     },
     {
         "variant_name": "DEVELOPMENT_3",
-        "variant_base": "Development_SPIF_BTL.s37",
+        "variant_base": "DEVELOPMENT_SPIF_BTL.s37",
         "variant_idbyte": "0xF3",
         "optional": 1
     },
     {
         "variant_name": "DEVELOPMENT_4",
-        "variant_base": "Development_SPIF_BTL.s37",
+        "variant_base": "DEVELOPMENT_SPIF_BTL.s37",
         "variant_idbyte": "0xF4",
         "optional": 1
     },
     {
         "variant_name": "DEVELOPMENT_5",
-        "variant_base": "Development_SPIF_BTL.s37",
+        "variant_base": "DEVELOPMENT_SPIF_BTL.s37",
         "variant_idbyte": "0xF5",
         "optional": 1
     },
     {
         "variant_name": "DEVELOPMENT_6",
-        "variant_base": "Development_SPIF_BTL.s37",
+        "variant_base": "DEVELOPMENT_SPIF_BTL.s37",
         "variant_idbyte": "0xF6",
         "optional": 1
     },
     {
         "variant_name": "DEVELOPMENT_7",
-        "variant_base": "Development_SPIF_BTL.s37",
+        "variant_base": "DEVELOPMENT_SPIF_BTL.s37",
         "variant_idbyte": "0xF7",
         "optional": 1
     },
     {
         "variant_name": "DEVELOPMENT_8",
-        "variant_base": "Development_SPIF_BTL.s37",
+        "variant_base": "DEVELOPMENT_SPIF_BTL.s37",
         "variant_idbyte": "0xF8",
         "optional": 1
     },
     {
         "variant_name": "DEVELOPMENT_9",
-        "variant_base": "Development_SPIF_BTL.s37",
+        "variant_base": "DEVELOPMENT_SPIF_BTL.s37",
         "variant_idbyte": "0xF9",
         "optional": 1
     },
     {
         "variant_name": "DEVELOPMENT_A",
-        "variant_base": "Development_SPIF_BTL.s37",
+        "variant_base": "DEVELOPMENT_SPIF_BTL.s37",
         "variant_idbyte": "0xFA",
         "optional": 1
     },
     {
         "variant_name": "DEVELOPMENT_B",
-        "variant_base": "Development_SPIF_BTL.s37",
+        "variant_base": "DEVELOPMENT_SPIF_BTL.s37",
         "variant_idbyte": "0xFB",
         "optional": 1
     },
     {
         "variant_name": "DEVELOPMENT_C",
-        "variant_base": "Development_SPIF_BTL.s37",
+        "variant_base": "DEVELOPMENT_SPIF_BTL.s37",
         "variant_idbyte": "0xFC",
         "optional": 1
     },
     {
         "variant_name": "DEVELOPMENT_D",
-        "variant_base": "Development_SPIF_BTL.s37",
+        "variant_base": "DEVELOPMENT_SPIF_BTL.s37",
         "variant_idbyte": "0xFD",
         "optional": 1
     },
     {
         "variant_name": "DEVELOPMENT_E",
-        "variant_base": "Development_SPIF_BTL.s37",
+        "variant_base": "DEVELOPMENT_SPIF_BTL.s37",
         "variant_idbyte": "0xFE",
         "optional": 1
     },
     {
         "variant_name": "DEVELOPMENT_F",
-        "variant_base": "Development_SPIF_BTL.s37",
+        "variant_base": "DEVELOPMENT_SPIF_BTL.s37",
         "variant_idbyte": "0xFF",
         "optional": 1
     }

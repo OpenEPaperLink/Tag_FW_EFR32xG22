@@ -27,39 +27,29 @@ fi
 # Add capability for flash enable pin
 cp ../btl_callbacks_stub_override.c gecko_sdk_4.4.1/platform/bootloader/storage/btl_callbacks_stub.c
 
-# Path the flash driver to deal with inconsistent PDP tables in FMchip-sourced NOR flash
+# Patch the flash driver to deal with inconsistent PDP tables in FMchip-sourced NOR flash
 cp ../btl_storage_spiflash_sfdp_patched.c gecko_sdk_4.4.1/platform/bootloader/storage/spiflash_sfdp/btl_storage_spiflash_sfdp.c
 
-# For each hardware type, rebuild the binary and save a copy
-env C_DEFS=-DBTL_TYPE_BRD4402B make -f EFR32_SPIF_SingleSlot_BTL.Makefile -j8
-retVal=$?
-if [ $retVal -ne 0 ]; then
-    echo "Error building firmware"
-    exit $retVal
-fi
-cp build/debug/EFR32_SPIF_SingleSlot_BTL.s37 ../base_binaries/BRD4402B_SPIF_BTL.s37
-rm build/debug/sdk/platform/bootloader/driver/btl_driver_spi_controller_usart.*
-rm build/debug/sdk/platform/bootloader/storage/btl_callbacks_stub.*
+# For each hardware type, rebuild the binary and save a copy.
+# Any failure aborts the whole build, so a variant that fails to compile can
+# never end up with a stale copy of the previously built variant's binary.
+build_bootloader_variant() {
+  env C_DEFS=-DBTL_TYPE_$1 make -f EFR32_SPIF_SingleSlot_BTL.Makefile -j8
+  retVal=$?
+  if [ $retVal -ne 0 ]; then
+      echo "Error building bootloader variant $1"
+      exit $retVal
+  fi
+  cp build/debug/EFR32_SPIF_SingleSlot_BTL.s37 ../base_binaries/${1}_SPIF_BTL.s37 || exit 1
+  rm build/debug/sdk/platform/bootloader/driver/btl_driver_spi_controller_usart.*
+  rm build/debug/sdk/platform/bootloader/storage/btl_callbacks_stub.*
+}
 
-env C_DEFS=-DBTL_TYPE_SOLUM make -f EFR32_SPIF_SingleSlot_BTL.Makefile -j8
-cp build/debug/EFR32_SPIF_SingleSlot_BTL.s37 ../base_binaries/Solum_SPIF_BTL.s37
-rm build/debug/sdk/platform/bootloader/driver/btl_driver_spi_controller_usart.*
-rm build/debug/sdk/platform/bootloader/storage/btl_callbacks_stub.*
-
-env C_DEFS=-DBTL_TYPE_DISPLAYDATA make -f EFR32_SPIF_SingleSlot_BTL.Makefile -j8
-cp build/debug/EFR32_SPIF_SingleSlot_BTL.s37 ../base_binaries/Displaydata_SPIF_BTL.s37
-rm build/debug/sdk/platform/bootloader/driver/btl_driver_spi_controller_usart.*
-rm build/debug/sdk/platform/bootloader/storage/btl_callbacks_stub.*
-
-env C_DEFS=-DBTL_TYPE_CUSTOM make -f EFR32_SPIF_SingleSlot_BTL.Makefile -j8
-cp build/debug/EFR32_SPIF_SingleSlot_BTL.s37 ../base_binaries/Custom_SPIF_BTL.s37
-rm build/debug/sdk/platform/bootloader/driver/btl_driver_spi_controller_usart.*
-rm build/debug/sdk/platform/bootloader/storage/btl_callbacks_stub.*
-
-env C_DEFS=-DBTL_TYPE_MODCHIP make -f EFR32_SPIF_SingleSlot_BTL.Makefile -j8
-cp build/debug/EFR32_SPIF_SingleSlot_BTL.s37 ../base_binaries/Modchip_SPIF_BTL.s37
-rm build/debug/sdk/platform/bootloader/driver/btl_driver_spi_controller_usart.*
-rm build/debug/sdk/platform/bootloader/storage/btl_callbacks_stub.*
+build_bootloader_variant BRD4402B
+build_bootloader_variant SOLUM
+build_bootloader_variant DISPLAYDATA
+build_bootloader_variant CUSTOM
+build_bootloader_variant MODCHIP
 
 # ----- Add new HW types here and keep in sync with pinout and python ----
 

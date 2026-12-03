@@ -51,21 +51,39 @@ From a bash-like shell (note you might need to `sudo` docker depending on how yo
   - In this folder, run `docker run --rm -it --user builder -v $(pwd):/build -v ~/.gitconfig:/home/builder/.gitconfig silabs-builder` to launch a build shell
 - Run the build script (`./build_all.sh`) within the container
 
+#### Continuous integration and releases
+
+Every pull request and every commit to `main` is built by the [Github actions workflow](.github/workflows/build.yml)
+using a docker build. A pull request needs to pass at least this basic "does it build" check. The binaries from
+each build (application, bootloaders, bootloader + application images and the OTA file) can be downloaded from the
+workflow run's artifacts if desired.
+
+To cut a release:
+- Bump `SL_APPLICATION_VERSION` in `firmware/EFR32xG22_OEPL.slcp` and merge that to `main`
+- Tag the commit as `releases/v<version>` (matching `SL_APPLICATION_VERSION`) and push the tag
+- The workflow builds the tagged commit and creates a **draft** GitHub release with the binaries attached and a
+  changelog generated from the pull requests merged since the previous release tag
+- Review (and edit, if needed) the draft on the repository's Releases page, then publish it
+
 ## Flashing
 
 The firmware on device consists of a bootloader and a main firmware. Both need to be flashed
 to ensure the device runs properly, but the bootloader only needs to be flashed on the initial flash.
 Subsequent updates don't need to overwrite the bootloader.
 
-Use the image from the `full_binaries` folder for your initial flash (it's the bootloader + application firmware in one image).
-Afterwards, you can use the OEPL OTA process.
+Use a [released image](https://github.com/OpenEPaperLink/Tag_FW_EFR32xG22/releases) for your initial flash
+(it's the bootloader + application firmware in one image). Afterwards, you can use the OEPL OTA process.
 
+| Hardware | Bootloader | Main FW | Bootloader + Main |
+| -------- | ----------------------- | -------- | -------- |
+| Solum M3, EFR32BG22-based (autodetect screen based on userdata content) | SOLUM_AUTODETECT.s37 | firmware.s37 | SOLUM_AUTODETECT_FULL.s37 |
+| Pricer HD150 using [modchip](https://github.com/OpenEPaperLink/Hardware/pull/1) | MODCHIP_HD150.s37 | firmware.s37 | MODCHIP_HD150_FULL.s37 |
+
+Unreleased build targets (build locally):
 | Hardware | Bootloader | Main FW | Bootloader + Main |
 | -------- | ----------------------- | -------- | -------- |
 | WSTK + BRD4402B | BRD4402B_WSTK.s37 | firmware.s37 | BRD4402B_WSTK_FULL.s37 |
 | WSTK + BRD4402B + Seeed 104030067 | BRD4402B_WSTK_EPD.s37 | firmware.s37 | BRD4402B_WSTK_EPD_FULL.s37 |
-| Solum M3, EFR32BG22-based (autodetect screen based on userdata content) | SOLUM_AUTODETECT.s37 | firmware.s37 | SOLUM_AUTODETECT_FULL.s37 |
-| Pricer HD150 using [modchip](https://github.com/OpenEPaperLink/Hardware/pull/1) | MODCHIP_HD150.s37 | firmware.s37 | MODCHIP_HD150_FULL.s37 |
 
 ## Notes
 
