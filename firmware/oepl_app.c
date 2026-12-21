@@ -353,9 +353,9 @@ void oepl_app_process(void)
             led_data[10] = (data_to_process.AP_data.dataSize >> 16) & 0xFF;
             led_data[11] = (data_to_process.AP_data.dataSize >> 24) & 0xFF;
             if(oepl_led_flash_sequence(led_data)) {
-              DPRINTF("LED sequence executing\n");
+              DPRINTF("LED pattern playing\n");
             } else {
-              DPRINTF("LED sequence canceled since previous still in progress\n");
+              DPRINTF("LED off\n");
             }
             break;
           }
@@ -534,6 +534,7 @@ void oepl_app_process(void)
   if(event_flags != 0) {
     if(event_flags & EVENT_FLAG_BUTTON_1) {
       DPRINTF("Button handler for btn 1\n");
+      oepl_led_abort();
       oepl_radio_send_poll_with_reason(WAKEUP_REASON_BUTTON1);
       if(current_state == CONNECTED) {
         oepl_display_show_infoscreen(INFOSCREEN_WAKEUP_BUTTON1);
@@ -542,6 +543,7 @@ void oepl_app_process(void)
     }
     if(event_flags & EVENT_FLAG_BUTTON_2) {
       DPRINTF("Button handler for btn 2\n");
+      oepl_led_abort();
       oepl_radio_send_poll_with_reason(WAKEUP_REASON_BUTTON2);
       if(current_state == CONNECTED) {
         oepl_display_show_infoscreen(INFOSCREEN_WAKEUP_BUTTON2);
@@ -550,6 +552,7 @@ void oepl_app_process(void)
     }
     if(event_flags & EVENT_FLAG_GPIO) {
       DPRINTF("Button handler for generic GPIO\n");
+      oepl_led_abort();
       oepl_radio_send_poll_with_reason(WAKEUP_REASON_GPIO);
       if(current_state == CONNECTED) {
         oepl_display_show_infoscreen(INFOSCREEN_WAKEUP_GPIO);
@@ -558,6 +561,7 @@ void oepl_app_process(void)
     }
     if(event_flags & EVENT_FLAG_NFC_WAKE) {
       DPRINTF("Button handler for NFC wake pin\n");
+      oepl_led_abort();
       oepl_radio_send_poll_with_reason(WAKEUP_REASON_NFC);
       if(current_state == CONNECTED) {
         oepl_display_show_infoscreen(INFOSCREEN_WAKEUP_NFC);
