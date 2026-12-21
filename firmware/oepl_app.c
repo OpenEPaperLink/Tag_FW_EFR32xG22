@@ -105,6 +105,14 @@ static bool have_seen_ap = false;
 
 static volatile uint32_t event_flags = 0;
 
+// FWU handling once the AP confirms
+typedef enum {
+  FWU_CONFIRM_NONE,             // declined, nothing to do
+  FWU_CONFIRM_FAILED_TO_START,  // slot untouched, signal failure
+  FWU_CONFIRM_CHECK             // slot written, validate and apply
+} fwu_confirm_action_t;
+static fwu_confirm_action_t fwu_confirm_action = FWU_CONFIRM_NONE;
+
 // -----------------------------------------------------------------------------
 //                          Public Function Definitions
 // -----------------------------------------------------------------------------
@@ -407,7 +415,15 @@ void oepl_app_process(void)
             DPRINTF("Unknown CMD 0x%02x\n", data_to_process.AP_data.dataTypeArgument);
             break;
         }
-      } else if(data_to_process.AP_data.dataType == DATATYPE_FW_UPDATE) {
+      } else if(data_to_process.AP_data.dataType == DATATYPE_FW_UPDATE &&
+                fwu_confirm_action == FWU_CONFIRM_NONE) {
+        DPRINTF("FWU not downloaded, nothing to check\n");
+      } else if(data_to_process.AP_data.dataType == DATATYPE_FW_UPDATE &&
+                fwu_confirm_action == FWU_CONFIRM_FAILED_TO_START) {
+        DPRINTF("Couldn't start FWU, signaling failure\n");
+        oepl_radio_send_poll_with_reason(WAKEUP_REASON_FAILED_OTA_FW);
+      } else if(data_to_process.AP_data.dataType == DATATYPE_FW_UPDATE &&
+                fwu_confirm_action == FWU_CONFIRM_CHECK) {
         size_t highest_block;
         oepl_nvm_status_t status = oepl_fwu_get_highest_block_written(&highest_block);
         if(status == NVM_SUCCESS) {
@@ -734,12 +750,14 @@ static void application_state_transition(application_state_t new_state)
             } else {
               // we can't do this right now.
               DPRINTF("Failed to set upgrade meta\n");
+              fwu_confirm_action = FWU_CONFIRM_FAILED_TO_START;
               oepl_radio_acknowledge_action(data_to_process.AP_MAC, data_to_process.AP_PAN);
               new_state = AWAITING_CONFIRMATION;
             }
           } else if(status == NVM_ERROR) {
             // we can't do this right now.
             DPRINTF("FWU internal error, can't start\n");
+            fwu_confirm_action = FWU_CONFIRM_FAILED_TO_START;
             oepl_radio_acknowledge_action(data_to_process.AP_MAC, data_to_process.AP_PAN);
             new_state = AWAITING_CONFIRMATION;
           } else {
@@ -753,6 +771,7 @@ static void application_state_transition(application_state_t new_state)
                 datablock_in_progress.idx = 0;
                 if(oepl_fwu_set_metadata(0xFFFF, data_to_process.AP_data.dataVer, data_to_process.AP_data.dataSize) != NVM_SUCCESS) {
                   DPRINTF("Couldn't reset metadata\n");
+                  fwu_confirm_action = FWU_CONFIRM_FAILED_TO_START;
                   oepl_radio_acknowledge_action(data_to_process.AP_MAC, data_to_process.AP_PAN);
                   new_state = AWAITING_CONFIRMATION;
                 }
@@ -764,6 +783,7 @@ static void application_state_transition(application_state_t new_state)
                 if(datablock_in_progress.idx >= blocks_in_file - 1) {
                   // Our previous process succeeded, go to confirmation and retrigger upgrade
                   DPRINTF("Already received this file fully\n");
+                  fwu_confirm_action = FWU_CONFIRM_CHECK;
                   oepl_radio_acknowledge_action(data_to_process.AP_MAC, data_to_process.AP_PAN);
                   new_state = AWAITING_CONFIRMATION;
                 } else {
@@ -781,6 +801,7 @@ static void application_state_transition(application_state_t new_state)
               } else {
                 // we can't do this right now.
                 DPRINTF("Couldn't reset metadata\n");
+                fwu_confirm_action = FWU_CONFIRM_FAILED_TO_START;
                 oepl_radio_acknowledge_action(data_to_process.AP_MAC, data_to_process.AP_PAN);
                 new_state = AWAITING_CONFIRMATION;
               }
@@ -795,6 +816,9 @@ static void application_state_transition(application_state_t new_state)
 
       // Start the download if we still want to proceed
       if(new_state == DOWNLOAD) {
+        if(data_to_process.AP_data.dataType == DATATYPE_FW_UPDATE) {
+          fwu_confirm_action = FWU_CONFIRM_CHECK;
+        }
         datablock = NULL;
         oepl_radio_request_datablock(datablock_in_progress);
       }
@@ -810,6 +834,7 @@ static void application_process_data(oepl_radio_data_indication_t* data)
   // Process it in the main loop to not make our stack depth go bonkers
   if(current_state == CONNECTED || current_state == BOOT || current_state == DISCONNECTED) {
     memcpy(&data_to_process, data, sizeof(*data));
+    fwu_confirm_action = FWU_CONFIRM_NONE;
     application_state_transition(DATA_AVAILABLE);
   } else {
     // We received a poll response while still processing the previous 

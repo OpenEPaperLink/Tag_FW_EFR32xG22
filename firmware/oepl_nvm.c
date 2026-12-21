@@ -28,9 +28,7 @@
 
 #define NVM3_OBJECT_ID_FWU_METADATA         0x1000
 #define NVM3_OBJECT_ID_FWU_BLOCK_COUNTER    0x1001
-// Marker object written just before handing over to the bootloader to install
-// the staged image. Its presence on the next boot means an install was
-// triggered, which is the only way to detect a same-version reinstall.
+// Version of the image handed to the bootloader, to detect a same-version reinstall
 #define NVM3_OBJECT_ID_FWU_APPLY_PENDING    0x1002
 #define NVM3_OBJECT_ID_IMAGE_METADATA_BASE  0x2000
 #define NVM3_OBJECT_ID_IMAGE_METADATA_MAX   0x2010
@@ -63,6 +61,10 @@ typedef struct {
   size_t current_size;
   size_t staged_size;
 } device_fwu_meta_t;
+
+typedef struct {
+  uint32_t staged_app_version;
+} device_fwu_apply_marker_t;
 
 // -----------------------------------------------------------------------------
 //                          Static Function Declarations
@@ -666,10 +668,15 @@ oepl_nvm_status_t oepl_fwu_apply(void)
     goto exit;
   }
 
-  // Record that we're handing over to the bootloader, such that the next boot
-  // confirms the upgrade even if the version number didn't change.
-  uint8_t pending = 1;
-  nvm3_writeData(nvm3_defaultHandle, NVM3_OBJECT_ID_FWU_APPLY_PENDING, &pending, sizeof(pending));
+  ApplicationData_t staged_app;
+  uint32_t staged_btl_version;
+  if((status = bootloader_getImageInfo(0, &staged_app, &staged_btl_version)) == BOOTLOADER_OK) {
+    device_fwu_apply_marker_t marker = { .staged_app_version = staged_app.version };
+    DPRINTF("Installing staged application version %ld\n", staged_app.version);
+    nvm3_writeData(nvm3_defaultHandle, NVM3_OBJECT_ID_FWU_APPLY_PENDING, &marker, sizeof(marker));
+  } else {
+    DPRINTF("Couldn't read staged image info (%08lx)\n", status);
+  }
 
   // Note: this will trigger a reboot if all went well
   bootloader_rebootAndInstall();
@@ -691,8 +698,16 @@ bool oepl_fwu_is_upgraded(void)
   device_fwu_meta_t meta;
   uint32_t obj_type;
   size_t obj_len;
-  bool apply_pending = nvm3_getObjectInfo(nvm3_defaultHandle, NVM3_OBJECT_ID_FWU_APPLY_PENDING, &obj_type, &obj_len) == ECODE_NVM3_OK;
-  if(apply_pending) {
+  device_fwu_apply_marker_t marker;
+  bool apply_pending = false;
+  bool apply_succeeded = false;
+  if(nvm3_getObjectInfo(nvm3_defaultHandle, NVM3_OBJECT_ID_FWU_APPLY_PENDING, &obj_type, &obj_len) == ECODE_NVM3_OK) {
+    if(obj_len == sizeof(marker) &&
+       nvm3_readData(nvm3_defaultHandle, NVM3_OBJECT_ID_FWU_APPLY_PENDING, &marker, sizeof(marker)) == ECODE_NVM3_OK) {
+      apply_pending = true;
+      apply_succeeded = (uint16_t)marker.staged_app_version == oepl_hw_get_swversion();
+      DPRINTF("Install of version %ld was triggered, running %d\n", marker.staged_app_version, oepl_hw_get_swversion());
+    }
     nvm3_deleteObject(nvm3_defaultHandle, NVM3_OBJECT_ID_FWU_APPLY_PENDING);
   }
 
@@ -709,11 +724,20 @@ bool oepl_fwu_is_upgraded(void)
     return false;
   } else if(status == ECODE_NVM3_OK) {
     DPRINTF("Checking current rev %d against previously stored %d\n", oepl_hw_get_swversion(), meta.current_version);
-    if(apply_pending) {
-      // Covers reinstalling the same version, which the checks below can't see
+    if(apply_pending && apply_succeeded) {
       DPRINTF("Staged upgrade was applied\n");
       return true;
-    } else if(oepl_hw_get_swversion() > meta.current_version) {
+    } else if(apply_pending && oepl_hw_get_swversion() == meta.current_version) {
+      // Bootloader didn't install it
+      DPRINTF("Staged upgrade was not applied, discarding it\n");
+      oepl_fwu_erase();
+      return false;
+    } else if(apply_pending) {
+      // Left by an install of a release without markers
+      DPRINTF("Ignoring stale install marker\n");
+    }
+
+    if(oepl_hw_get_swversion() > meta.current_version) {
       // Todo: upgrade logic?
       DPRINTF("Upgrade happened\n");
       return true;
