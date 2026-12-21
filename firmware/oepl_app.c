@@ -195,11 +195,10 @@ void oepl_app_process(void)
           DPRINTF("  - Size %ldB\n", data_to_process.AP_data.dataSize);
           DPRINTF("  - Checksum %08lx%08lx\n", (uint32_t)(data_to_process.AP_data.dataVer >> 32), (uint32_t)data_to_process.AP_data.dataVer);
 
-          if((data_to_process.AP_data.dataTypeArgument & IMG_EXTTYPE_LUT_MASK) > 1) {
-            DPRINTF("Custom LUT support not implemented\n");
-            // Don't download, skip to confirmation
-            application_state_transition(AWAITING_CONFIRMATION);
-            break;
+          uint8_t lut = data_to_process.AP_data.dataTypeArgument & IMG_EXTTYPE_LUT_MASK;
+          if(lut > 1) {
+            // Full = 0, default = 1, faster = 2 or 3
+            DPRINTF("Custom LUT support for %d not implemented, drawing with full refresh\n", lut);
           }
 
           oepl_stored_image_hdr_t img_meta;
