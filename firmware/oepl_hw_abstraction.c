@@ -14,6 +14,8 @@
 #include "em_wdog.h"
 #include "em_iadc.h"
 #include "em_rmu.h"
+#include "em_timer.h"
+#include "em_core.h"
 #include "gpiointerrupt.h"
 #include "sl_sleeptimer.h"
 #include "sl_power_manager.h"
@@ -362,33 +364,117 @@ void oepl_hw_init(void)
   oepl_display_init(&displayconfig);
 }
 
+// A dimmed colour on the RGB LED comes from TIMER1 in PWM mode (TIMER0 is used
+// by RAIL). A TIMER doesn't run in EM2, so the CPU is kept in EM1 while a
+// dimmed colour is on. Full-brightness colours are driven by GPIO instead.
+#define LED_PWM_TIMER         TIMER1
+#define LED_PWM_TIMER_CLOCK   cmuClock_TIMER1
+#define LED_PWM_TIMER_IDX     1
+#define LED_PWM_FREQ_HZ       16000
+static bool led_pwm_active = false;
+
+static void led_pwm_route(uint8_t cc, uint8_t hwval, uint32_t level, uint32_t max_level, uint32_t top)
+{
+  if(!hwval || level == 0) {
+    // Not routed: the pin keeps its GPIO level, which is off
+    return;
+  }
+  TIMER_InitCC_TypeDef cc_init = TIMER_INITCC_DEFAULT;
+  cc_init.mode = timerCCModePWM;
+  // The LEDs are active low: invert, so that the duty cycle is the on time
+  cc_init.outInvert = true;
+  TIMER_InitCC(LED_PWM_TIMER, cc, &cc_init);
+  // A compare value above TOP keeps the output on for the whole period
+  TIMER_CompareSet(LED_PWM_TIMER, cc, level >= max_level ? top + 1 : (top * level) / max_level);
+
+  uint32_t route = (((hwval & 0x70) >> 4) << _GPIO_TIMER_CC0ROUTE_PORT_SHIFT)
+                   | ((hwval & 0x0F) << _GPIO_TIMER_CC0ROUTE_PIN_SHIFT);
+  switch(cc) {
+    case 0:
+      GPIO->TIMERROUTE[LED_PWM_TIMER_IDX].CC0ROUTE = route;
+      GPIO->TIMERROUTE[LED_PWM_TIMER_IDX].ROUTEEN |= GPIO_TIMER_ROUTEEN_CC0PEN;
+      break;
+    case 1:
+      GPIO->TIMERROUTE[LED_PWM_TIMER_IDX].CC1ROUTE = route;
+      GPIO->TIMERROUTE[LED_PWM_TIMER_IDX].ROUTEEN |= GPIO_TIMER_ROUTEEN_CC1PEN;
+      break;
+    case 2:
+      GPIO->TIMERROUTE[LED_PWM_TIMER_IDX].CC2ROUTE = route;
+      GPIO->TIMERROUTE[LED_PWM_TIMER_IDX].ROUTEEN |= GPIO_TIMER_ROUTEEN_CC2PEN;
+      break;
+  }
+}
+
+// The LEDs are active low
+static void led_gpio_set(uint8_t hwval, bool on)
+{
+  if(!hwval) {
+    return;
+  }
+  if(on) {
+    GPIO_PinOutClear((hwval & 0x70) >> 4, hwval & 0x0F);
+  } else {
+    GPIO_PinOutSet((hwval & 0x70) >> 4, hwval & 0x0F);
+  }
+}
+
+static void led_pwm_stop(void)
+{
+  if(!led_pwm_active) {
+    return;
+  }
+  // Unroute first: the pins go back to their GPIO level (high, off)
+  GPIO->TIMERROUTE[LED_PWM_TIMER_IDX].ROUTEEN = 0;
+  TIMER_Enable(LED_PWM_TIMER, false);
+  TIMER_Reset(LED_PWM_TIMER);
+  CMU_ClockEnable(LED_PWM_TIMER_CLOCK, false);
+  sl_power_manager_remove_em_requirement(SL_POWER_MANAGER_EM1);
+  led_pwm_active = false;
+}
+
+/**************************************************************************//**
+ * Turn the LED on in an RGB332 colour (rrrgggbb: each channel's value sets its
+ * brightness), or off. On tags with only a white LED, any colour is white.
+ * Can be called from interrupt context.
+ *****************************************************************************/
 void oepl_hw_set_led(uint8_t color, bool on)
 {
+  CORE_DECLARE_IRQ_STATE;
+  CORE_ENTER_CRITICAL();
   if(red_hwval || green_hwval || blue_hwval) {
-    // todo: color support using PWM on a timer
-    (void) color;
-    if(on) {
-      if(color & 0b11100000)
-      GPIO_PinOutClear((red_hwval & 0x70) >> 4, red_hwval & 0x0F);
-      if(color & 0b00011100)
-      GPIO_PinOutClear((green_hwval & 0x70) >> 4, green_hwval & 0x0F);
-      if(color & 0b00000011)
-      GPIO_PinOutClear((blue_hwval & 0x70) >> 4, blue_hwval & 0x0F);
-    } else {
-      if(color & 0b11100000)
-      GPIO_PinOutSet((red_hwval & 0x70) >> 4, red_hwval & 0x0F);
-      if(color & 0b00011100)
-      GPIO_PinOutSet((green_hwval & 0x70) >> 4, green_hwval & 0x0F);
-      if(color & 0b00000011)
-      GPIO_PinOutSet((blue_hwval & 0x70) >> 4, blue_hwval & 0x0F);
+    led_pwm_stop();
+    led_gpio_set(red_hwval, false);
+    led_gpio_set(green_hwval, false);
+    led_gpio_set(blue_hwval, false);
+    uint32_t red = (color >> 5) & 0x07, green = (color >> 2) & 0x07, blue = color & 0x03;
+    if(on && (red == 0 || red == 7) && (green == 0 || green == 7) && (blue == 0 || blue == 3)) {
+      // Every channel is off or at full brightness: drive the pins directly.
+      // GPIO keeps its state in EM2, so the CPU can sleep during the flash.
+      led_gpio_set(red_hwval, red != 0);
+      led_gpio_set(green_hwval, green != 0);
+      led_gpio_set(blue_hwval, blue != 0);
+    } else if(on && ((red && red_hwval) || (green && green_hwval) || (blue && blue_hwval))) {
+      sl_power_manager_add_em_requirement(SL_POWER_MANAGER_EM1);
+      led_pwm_active = true;
+      CMU_ClockEnable(LED_PWM_TIMER_CLOCK, true);
+      TIMER_Init_TypeDef init = TIMER_INIT_DEFAULT;
+      init.enable = false;
+      TIMER_Init(LED_PWM_TIMER, &init);
+      uint32_t top = CMU_ClockFreqGet(LED_PWM_TIMER_CLOCK) / LED_PWM_FREQ_HZ - 1;
+      TIMER_TopSet(LED_PWM_TIMER, top);
+      led_pwm_route(0, red_hwval, red, 7, top);
+      led_pwm_route(1, green_hwval, green, 7, top);
+      led_pwm_route(2, blue_hwval, blue, 3, top);
+      TIMER_Enable(LED_PWM_TIMER, true);
     }
   } else if(white_hwval) {
-    if(on) {
+    if(on && color != 0) {
       GPIO_PinOutClear((white_hwval & 0x70) >> 4, white_hwval & 0x0F);
     } else {
       GPIO_PinOutSet((white_hwval & 0x70) >> 4, white_hwval & 0x0F);
     }
   }
+  CORE_EXIT_CRITICAL();
 }
 
 static void gpioint_cb(uint8_t pin, void* ctx)
