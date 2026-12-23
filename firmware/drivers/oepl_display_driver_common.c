@@ -80,6 +80,12 @@ static scan_parameters_t scan_parameters = {
   .buf = NULL
 };
 
+// A BUSY line that doesn't clear (a broken or missing panel) would keep the tag
+// awake forever. After this long the wait gives up, and later waits in the same
+// display session return straight away. The longest expected refresh is 120 s.
+#define BUSY_HARD_LIMIT_MS (180 * 1000)
+static bool busy_stuck = false;
+
 // -----------------------------------------------------------------------------
 //                          Public Function Definitions
 // -----------------------------------------------------------------------------
@@ -154,6 +160,7 @@ static void _assert_command(void)
 void oepl_display_driver_common_activate(void)
 {
   oepl_display_driver_common_init();
+  busy_stuck = false;
 
   // Start with powering the display
   if(cfg->display->enable.port != gpioPortInvalid) {
@@ -418,6 +425,7 @@ void oepl_display_driver_wait(size_t timeout_ms)
   if(status == SL_STATUS_OK) {
     while(!busywait_timer_expired) {
       sl_power_manager_sleep();
+      oepl_hw_watchdog_feed();
     }
   } else {
     DPRINTF("Couldn't start timer for %ld ms, resorting to busywait\n", timeout_ms);
@@ -432,6 +440,10 @@ void oepl_display_driver_wait(size_t timeout_ms)
 
 void oepl_display_driver_wait_busy(size_t timeout_ms, unsigned int expected_pin_state)
 {
+  if(busy_stuck) {
+    return;
+  }
+
   uint32_t start_ticks = sl_sleeptimer_get_tick_count();
   cb_after_busy = busywait_internal_cb;
   switch(cfg->display->BUSY.port) {
@@ -452,27 +464,41 @@ void oepl_display_driver_wait_busy(size_t timeout_ms, unsigned int expected_pin_
   GPIO_IntClear(1<<(cfg->display->BUSY.pin));
   GPIO_IntEnable(1<<(cfg->display->BUSY.pin));
 
-  if(timeout_ms) {
-    sl_status_t status = sl_sleeptimer_restart_timer_ms(
-                          &busywait_timer_handle,
-                          timeout_ms,
-                          busywait_timer_cb,
-                          NULL, 0, SL_SLEEPTIMER_NO_HIGH_PRECISION_HF_CLOCKS_REQUIRED_FLAG);
-    if(status != SL_STATUS_OK) {
-      DPRINTF("Couldn't start sleeptimer!!!\n");
-    }
+  // Without an expected time, the timer only serves the hard limit
+  bool warned = (timeout_ms == 0);
+  if(timeout_ms == 0 || timeout_ms > BUSY_HARD_LIMIT_MS) {
+    timeout_ms = BUSY_HARD_LIMIT_MS;
   }
-  
+  sl_status_t status = sl_sleeptimer_restart_timer_ms(
+                        &busywait_timer_handle,
+                        timeout_ms,
+                        busywait_timer_cb,
+                        NULL, 0, SL_SLEEPTIMER_NO_HIGH_PRECISION_HF_CLOCKS_REQUIRED_FLAG);
+  if(status != SL_STATUS_OK) {
+    DPRINTF("Couldn't start sleeptimer!!!\n");
+  }
+
+
   while(GPIO_PinInGet(cfg->display->BUSY.port, cfg->display->BUSY.pin) != expected_pin_state) {
     sl_power_manager_sleep();
+    oepl_hw_watchdog_feed();
+    if(sl_sleeptimer_tick_to_ms(sl_sleeptimer_get_tick_count() - start_ticks) >= BUSY_HARD_LIMIT_MS) {
+      DPRINTF("Display still busy after %d s, giving up on it\n", BUSY_HARD_LIMIT_MS / 1000);
+      sl_sleeptimer_stop_timer(&busywait_timer_handle);
+      busy_stuck = true;
+      break;
+    }
     if(pinchange_detected) {
       DPRINTF("BUSY deasserted\n");
       sl_sleeptimer_stop_timer(&busywait_timer_handle);
       pinchange_detected = false;
     }
     if(busywait_timer_expired) {
-      DPRINTF("Display took longer than expected (>%dms) to clear busy\n", timeout_ms);
-      // Avoid printing endless, but keep waiting for signal
+      // Warn once, but keep waiting for the signal
+      if(!warned) {
+        DPRINTF("Display took longer than expected (>%dms) to clear busy\n", timeout_ms);
+        warned = true;
+      }
       busywait_timer_expired = false;
 
       // Avoid a potential lockup situation where we may end up not detecting the busy pin gone high

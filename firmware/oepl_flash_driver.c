@@ -8,6 +8,7 @@
 #include <spidrv.h>
 #include "string.h"
 #include "sl_udelay.h"
+#include <stdbool.h>
 
 // -----------------------------------------------------------------------------
 //                              Configuration values
@@ -29,7 +30,7 @@
 //                          Static Function Declarations
 // -----------------------------------------------------------------------------
 static void init_flashdriver(void);
-static void setup_spi(void);
+static bool setup_spi(void);
 static void teardown_spi(void);
 static void read_bytes(uint32_t address, uint8_t* buffer, size_t bytes);
 
@@ -56,7 +57,13 @@ uint32_t HAL_flashRead(uint32_t address, uint8_t *buffer, uint32_t num)
     oepl_hw_crash(DBG_FLASH, false, "Unknown flash configuration\n");
   }
 
-  setup_spi();
+  if(!setup_spi()) {
+    // Callers don't check the result: hand them zeroes rather than whatever
+    // was in the buffer.
+    teardown_spi();
+    memset(buffer, 0, num);
+    return 0;
+  }
   read_bytes(address, buffer, num);
   teardown_spi();
 
@@ -75,7 +82,14 @@ static void init_flashdriver(void)
   cfg = oepl_efr32xg22_get_config();
 }
 
-static void setup_spi(void)
+// A flash that doesn't answer reads as all zeroes or all ones, depending on
+// how MISO floats. Give it 10 ms to answer, and 500 ms to finish a write or
+// erase (reads only happen between those, so it should never be busy).
+#define FLASH_JEDEC_TRIES 100
+#define FLASH_BUSY_TRIES  5000
+#define FLASH_RETRY_US    100
+
+static bool setup_spi(void)
 {
   SPIDRV_Init_t spi_init = SPIDRV_MASTER_DEFAULT;
   spi_init.port = cfg->flash->usart;
@@ -112,23 +126,40 @@ static void setup_spi(void)
 
   // Sanity checks before reading from flash:
   // Check the JEDEC ID can be read
-  uint8_t jedec_id[4] = {0x9F, 0x00, 0x00, 0x00};
-  while(jedec_id[1] == 0) {
+  uint8_t jedec_id[4];
+  size_t tries = 0;
+  do {
+    if(tries > 0) {
+      sl_udelay_wait(FLASH_RETRY_US);
+    }
+    jedec_id[0] = 0x9F;
     GPIO_PinOutClear(cfg->flash->nCS.port, cfg->flash->nCS.pin);
     SPIDRV_MTransferB(handle, jedec_id, jedec_id, 4);
     GPIO_PinOutSet(cfg->flash->nCS.port, cfg->flash->nCS.pin);
-    jedec_id[0] = 0x9F;
+  } while((jedec_id[1] == 0x00 || jedec_id[1] == 0xFF) && ++tries < FLASH_JEDEC_TRIES);
+  if(jedec_id[1] == 0x00 || jedec_id[1] == 0xFF) {
+    DPRINTF("Flash doesn't answer (JEDEC ID %02x)\n", jedec_id[1]);
+    return false;
   }
 
   // Check the busy bit is not set
-  jedec_id[0] = 0x05;
-  jedec_id[1] = 0xFF;
-  while((jedec_id[1] & 0x01) != 0) {
+  uint8_t status[2];
+  tries = 0;
+  do {
+    if(tries > 0) {
+      sl_udelay_wait(FLASH_RETRY_US);
+    }
+    status[0] = 0x05;
     GPIO_PinOutClear(cfg->flash->nCS.port, cfg->flash->nCS.pin);
-    SPIDRV_MTransferB(handle, jedec_id, jedec_id, 2);
+    SPIDRV_MTransferB(handle, status, status, 2);
     GPIO_PinOutSet(cfg->flash->nCS.port, cfg->flash->nCS.pin);
-    jedec_id[0] = 0x05;
+  } while((status[1] & 0x01) != 0 && ++tries < FLASH_BUSY_TRIES);
+  if((status[1] & 0x01) != 0) {
+    DPRINTF("Flash stays busy (status %02x)\n", status[1]);
+    return false;
   }
+
+  return true;
 }
 
 static void teardown_spi(void)

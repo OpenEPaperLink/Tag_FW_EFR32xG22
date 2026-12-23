@@ -163,19 +163,6 @@ oepl_nvm_status_t oepl_nvm_factory_reset(uint8_t hwid)
   devconfig.bulk_storage_pagesize = flashInfo.flashInfo.pageSize;
   devconfig.bulk_storage_base_address = slotInfo.address + slotInfo.length;
 
-  DPRINTF("Raw flash content before erase:\n");
-  for(size_t i = 0; i < flashInfo.flashInfo.partSize / 32; i+=32) {
-    uint8_t buffer[32];
-    bootloader_readRawStorage(i, buffer, 32);
-    for(size_t j = 0; j < 32; j++) {
-      DPRINTF("%02x", buffer[j]);
-      if(j > 0 && j % 8 == 0) {
-        DPRINTF(" ");
-      }
-    }
-    DPRINTF("\n");
-  }
-
   // Erase the storage
   status = bootloader_eraseRawStorage(slotInfo.address, flashInfo.flashInfo.partSize);
   if(status != BOOTLOADER_OK) {
