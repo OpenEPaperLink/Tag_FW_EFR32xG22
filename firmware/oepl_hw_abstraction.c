@@ -486,6 +486,8 @@ bool oepl_hw_get_temperature(int8_t* temperature_degc)
   return true;
 }
 
+#define IADC_VREF_MV 1210
+
 bool oepl_hw_get_voltage(uint16_t* voltage_mv, bool force_measurement)
 {
   static uint32_t last_measurement_ticks = 0;
@@ -519,7 +521,7 @@ bool oepl_hw_get_voltage(uint16_t* voltage_mv, bool force_measurement)
     // Configuration 0 is used by both scan and single conversions by default
     // Use internal bandgap (supply voltage in mV) as reference
     initAllConfigs.configs[0].reference = iadcCfgReferenceInt1V2;
-    initAllConfigs.configs[0].vRef = 1210;
+    initAllConfigs.configs[0].vRef = IADC_VREF_MV;
     initAllConfigs.configs[0].osrHighSpeed = iadcCfgOsrHighSpeed2x;
     initAllConfigs.configs[0].analogGain = iadcCfgAnalogGain1x;
 
@@ -549,7 +551,7 @@ bool oepl_hw_get_voltage(uint16_t* voltage_mv, bool force_measurement)
 
     // Get ADC result
     uint32_t sample = IADC_pullSingleFifoResult(IADC0).data;
-    voltage_reading_cache = ((sample * 4 * 1200) / 4095);
+    voltage_reading_cache = ((sample * 4 * IADC_VREF_MV) / 4095);
 
     IADC_command(IADC0, iadcCmdStopSingle);
     IADC_reset(IADC0);
