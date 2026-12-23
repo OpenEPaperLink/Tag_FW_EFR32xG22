@@ -160,7 +160,8 @@ void oepl_display_init(oepl_efr32xg22_displayparams_t* driverconfig)
     .num_colors = driverconfig->have_fourthcolor ? 4 : driverconfig->have_thirdcolor ? 3 : 2,
     .swapXY = driverconfig->swapXY,
     .mirrorH = driverconfig->mirrorX,
-    .mirrorV = driverconfig->mirrorY
+    .mirrorV = driverconfig->mirrorY,
+    .ctrl_subtype = driverconfig->ctrl_subtype
   };
 
   xres = displayparams.x_res;

@@ -235,8 +235,10 @@ static void display_reinit(void)
       oepl_hw_crash(DBG_DISPLAY, false, "Invalid colors for 9.7\" SSD\n");
     }
   } else {
-    // The other Solum SSD's seem to behave more or less unified
-    EMIT_INSTRUCTION_VAR_DATA(CMD_DRV_OUTPUT_CTRL, {params->y_res_effective & 0xFF, params->y_res_effective >> 8, 0x00});
+    // The other Solum SSD's seem to behave more or less unified, except this one
+    // subtype which needs to invert the Y axis in the controller
+    uint8_t outputctrl = params->ctrl_subtype == 0x0C ? 0x01 : 0x00;
+    EMIT_INSTRUCTION_VAR_DATA(CMD_DRV_OUTPUT_CTRL, {params->y_res_effective & 0xFF, params->y_res_effective >> 8, outputctrl});
     if(params->mirrorV) {
       EMIT_INSTRUCTION_STATIC_DATA(CMD_DATA_ENTRY_MODE, {0x03});
       EMIT_INSTRUCTION_VAR_DATA(CMD_WINDOW_Y_SIZE, {params->y_offset & 0xFF, params->y_offset >> 8, (params->y_offset + params->y_res_effective) & 0xFF, (params->y_offset + params->y_res_effective) >> 8});

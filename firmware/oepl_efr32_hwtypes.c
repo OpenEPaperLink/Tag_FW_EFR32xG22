@@ -481,7 +481,10 @@ bool oepl_efr32xg22_get_displayparams(oepl_efr32xg22_displayparams_t* displaypar
   if(tagcfg == NULL || tagcfg->display == NULL) {
     return false;
   }
-  
+
+  // Controller subvariant is only known for autodetected hardware
+  displayparams->ctrl_subtype = 0;
+
   if(tagcfg->display->type == EPD_SOLUM_AUTODETECT) {
     uint8_t solum_ctrltype = *((uint8_t*) (USERDATA_BASE + 0x09));
     uint8_t solum_colortype = *((uint8_t*) (USERDATA_BASE + 0x0A));
@@ -493,8 +496,12 @@ bool oepl_efr32xg22_get_displayparams(oepl_efr32xg22_displayparams_t* displaypar
     displayparams->yres = solum_yres;
     displayparams->have_thirdcolor = (solum_colortype == 0x01 || solum_colortype == 0x02 || solum_colortype == 0x03);
     displayparams->have_fourthcolor = solum_colortype == 0x03;
+    displayparams->ctrl_subtype = solum_ctrltype;
 
     switch(solum_ctrltype) {
+      case 0x0C:
+        // EL016F3WRA 200x200 BWR with mirrored Y
+        // from https://github.com/OpenEPaperLink/Tag_FW_EFR32xG22/issues/26
       case 0x0F:
       case 0x12:
       case 0x15:
