@@ -28,6 +28,8 @@
 
 #define NVM3_OBJECT_ID_FWU_METADATA         0x1000
 #define NVM3_OBJECT_ID_FWU_BLOCK_COUNTER    0x1001
+// Version of the image handed to the bootloader, to detect a same-version reinstall
+#define NVM3_OBJECT_ID_FWU_APPLY_PENDING    0x1002
 #define NVM3_OBJECT_ID_IMAGE_METADATA_BASE  0x2000
 #define NVM3_OBJECT_ID_IMAGE_METADATA_MAX   0x2010
 
@@ -60,10 +62,15 @@ typedef struct {
   size_t staged_size;
 } device_fwu_meta_t;
 
+typedef struct {
+  uint32_t staged_app_version;
+} device_fwu_apply_marker_t;
+
 // -----------------------------------------------------------------------------
 //                          Static Function Declarations
 // -----------------------------------------------------------------------------
 static oepl_nvm_status_t check_fwu_md5(void);
+static oepl_nvm_status_t fwu_erase_slot(void);
 
 // -----------------------------------------------------------------------------
 //                                Global Variables
@@ -475,29 +482,13 @@ oepl_nvm_status_t oepl_nvm_setting_set_default(oepl_setting_entry_t entry)
 // ------------------------ OTA upgrade functionality --------------------------
 oepl_nvm_status_t oepl_fwu_erase(void)
 {
-  int32_t status;
-  oepl_hw_flash_wake();
-  if((status = bootloader_init()) != BOOTLOADER_OK)
-  {
-    DPRINTF("Failed BTL init with %08lx\n", status);
-    goto exit;
+  // Always drop the staged metadata, even if the erase failed: the next
+  // download will then be seen as a new file and retry the erase.
+  oepl_nvm_status_t retval = fwu_erase_slot();
+  oepl_nvm_status_t meta_status = oepl_fwu_set_metadata(0, 0, 0);
+  if(retval == NVM_SUCCESS) {
+    retval = meta_status;
   }
-
-  if((status = bootloader_eraseStorageSlot(0)) != BOOTLOADER_OK)
-  {
-    DPRINTF("Failed BTL erase with %08lx\n", status);
-    goto done;
-  }
-
-  oepl_nvm_status_t retval = oepl_fwu_set_metadata(0, 0, 0);
-
-  done:
-  if((status = bootloader_deinit()) != BOOTLOADER_OK)
-  {
-    DPRINTF("Failed BTL deinit with %08lx\n", status);
-  }
-  exit:
-  oepl_hw_flash_deepsleep();
   return retval;
 }
 
@@ -505,6 +496,14 @@ oepl_nvm_status_t oepl_fwu_set_metadata(uint16_t new_version, uint64_t file_md5,
 {
   device_fwu_meta_t meta;
   nvm3_deleteObject(nvm3_defaultHandle, NVM3_OBJECT_ID_FWU_BLOCK_COUNTER);
+  if(file_size != 0) {
+    // Staging a (new) download, which will be written from block 0. The
+    // bootloader can only write to erased storage, so make sure the slot
+    // doesn't hold leftovers of a previous image or failed attempt.
+    if(fwu_erase_slot() != NVM_SUCCESS) {
+      return NVM_ERROR;
+    }
+  }
   Ecode_t status = nvm3_readData(nvm3_defaultHandle, NVM3_OBJECT_ID_FWU_METADATA, &meta, sizeof(meta));
   if(status == ECODE_NVM3_ERR_KEY_NOT_FOUND) {
     meta.current_md5 = 0;
@@ -669,11 +668,22 @@ oepl_nvm_status_t oepl_fwu_apply(void)
     goto exit;
   }
 
+  ApplicationData_t staged_app;
+  uint32_t staged_btl_version;
+  if((status = bootloader_getImageInfo(0, &staged_app, &staged_btl_version)) == BOOTLOADER_OK) {
+    device_fwu_apply_marker_t marker = { .staged_app_version = staged_app.version };
+    DPRINTF("Installing staged application version %ld\n", staged_app.version);
+    nvm3_writeData(nvm3_defaultHandle, NVM3_OBJECT_ID_FWU_APPLY_PENDING, &marker, sizeof(marker));
+  } else {
+    DPRINTF("Couldn't read staged image info (%08lx)\n", status);
+  }
+
   // Note: this will trigger a reboot if all went well
   bootloader_rebootAndInstall();
 
   // If we end up here, it's an error
   DPRINTF("Fell through bootload application\n");
+  nvm3_deleteObject(nvm3_defaultHandle, NVM3_OBJECT_ID_FWU_APPLY_PENDING);
 exit:
   if((status = bootloader_deinit()) != BOOTLOADER_OK) {
     DPRINTF("Failed BTL deinit with %08lx\n", status);
@@ -686,6 +696,21 @@ exit:
 bool oepl_fwu_is_upgraded(void)
 {
   device_fwu_meta_t meta;
+  uint32_t obj_type;
+  size_t obj_len;
+  device_fwu_apply_marker_t marker;
+  bool apply_pending = false;
+  bool apply_succeeded = false;
+  if(nvm3_getObjectInfo(nvm3_defaultHandle, NVM3_OBJECT_ID_FWU_APPLY_PENDING, &obj_type, &obj_len) == ECODE_NVM3_OK) {
+    if(obj_len == sizeof(marker) &&
+       nvm3_readData(nvm3_defaultHandle, NVM3_OBJECT_ID_FWU_APPLY_PENDING, &marker, sizeof(marker)) == ECODE_NVM3_OK) {
+      apply_pending = true;
+      apply_succeeded = (uint16_t)marker.staged_app_version == oepl_hw_get_swversion();
+      DPRINTF("Install of version %ld was triggered, running %d\n", marker.staged_app_version, oepl_hw_get_swversion());
+    }
+    nvm3_deleteObject(nvm3_defaultHandle, NVM3_OBJECT_ID_FWU_APPLY_PENDING);
+  }
+
   Ecode_t status = nvm3_readData(nvm3_defaultHandle, NVM3_OBJECT_ID_FWU_METADATA, &meta, sizeof(meta));
   if(status == ECODE_NVM3_ERR_KEY_NOT_FOUND) {
     DPRINTF("No firmware meta data found, creating\n");
@@ -699,6 +724,19 @@ bool oepl_fwu_is_upgraded(void)
     return false;
   } else if(status == ECODE_NVM3_OK) {
     DPRINTF("Checking current rev %d against previously stored %d\n", oepl_hw_get_swversion(), meta.current_version);
+    if(apply_pending && apply_succeeded) {
+      DPRINTF("Staged upgrade was applied\n");
+      return true;
+    } else if(apply_pending && oepl_hw_get_swversion() == meta.current_version) {
+      // Bootloader didn't install it
+      DPRINTF("Staged upgrade was not applied, discarding it\n");
+      oepl_fwu_erase();
+      return false;
+    } else if(apply_pending) {
+      // Left by an install of a release without markers
+      DPRINTF("Ignoring stale install marker\n");
+    }
+
     if(oepl_hw_get_swversion() > meta.current_version) {
       // Todo: upgrade logic?
       DPRINTF("Upgrade happened\n");
@@ -1130,11 +1168,38 @@ oepl_nvm_status_t oepl_nvm_read_image_bytes(size_t img_idx, size_t offset, uint8
 // -----------------------------------------------------------------------------
 //                          Static Function Definitions
 // -----------------------------------------------------------------------------
+static oepl_nvm_status_t fwu_erase_slot(void)
+{
+  int32_t status;
+  oepl_nvm_status_t retval = NVM_ERROR;
+  oepl_hw_flash_wake();
+  if((status = bootloader_init()) != BOOTLOADER_OK)
+  {
+    DPRINTF("Failed BTL init with %08lx\n", status);
+    goto exit;
+  }
+
+  DPRINTF("Erasing FWU slot\n");
+  if((status = bootloader_eraseStorageSlot(0)) != BOOTLOADER_OK)
+  {
+    DPRINTF("Failed BTL erase with %08lx\n", status);
+  } else {
+    retval = NVM_SUCCESS;
+  }
+
+  if((status = bootloader_deinit()) != BOOTLOADER_OK)
+  {
+    DPRINTF("Failed BTL deinit with %08lx\n", status);
+  }
+  exit:
+  oepl_hw_flash_deepsleep();
+  return retval;
+}
+
 // Split this in a separate subroutine as the call stack blows up otherwise
 static oepl_nvm_status_t check_fwu_md5(void)
 {
   uint8_t read_buffer[512];
-  size_t offset;
   MD5Context md5;
   device_fwu_meta_t meta;
   oepl_nvm_status_t retval = NVM_SUCCESS;
@@ -1150,7 +1215,7 @@ static oepl_nvm_status_t check_fwu_md5(void)
 
   oepl_hw_flash_wake();
 
-  size_t read_size = meta.staged_size - 0 > sizeof(read_buffer) ? sizeof(read_buffer) : meta.staged_size - offset;
+  size_t read_size = meta.staged_size > sizeof(read_buffer) ? sizeof(read_buffer) : meta.staged_size;
   DPRINTF("Verifying MD5 on %d bytes in chunks of %d\n", meta.staged_size, read_size);
   md5Init(&md5);
   for(size_t offset = 0; offset < meta.staged_size;) {
@@ -1165,7 +1230,7 @@ static oepl_nvm_status_t check_fwu_md5(void)
   }
   md5Finalize(&md5);
 
-  if(memcmp(&md5.digest[0], &meta.staged_md5, sizeof(meta.staged_md5) != 0)) {
+  if(memcmp(&md5.digest[0], &meta.staged_md5, sizeof(meta.staged_md5)) != 0) {
     DPRINTF("MD5 failed, got [ ");
     for(size_t i = 0; i < 8; i++) {
       DPRINTF("%02X", md5.digest[i]);

@@ -105,6 +105,14 @@ static bool have_seen_ap = false;
 
 static volatile uint32_t event_flags = 0;
 
+// FWU handling once the AP confirms
+typedef enum {
+  FWU_CONFIRM_NONE,             // declined, nothing to do
+  FWU_CONFIRM_FAILED_TO_START,  // slot untouched, signal failure
+  FWU_CONFIRM_CHECK             // slot written, validate and apply
+} fwu_confirm_action_t;
+static fwu_confirm_action_t fwu_confirm_action = FWU_CONFIRM_NONE;
+
 // -----------------------------------------------------------------------------
 //                          Public Function Definitions
 // -----------------------------------------------------------------------------
@@ -406,18 +414,28 @@ void oepl_app_process(void)
             DPRINTF("Unknown CMD 0x%02x\n", data_to_process.AP_data.dataTypeArgument);
             break;
         }
-      } else if(data_to_process.AP_data.dataType == DATATYPE_FW_UPDATE) {
+      } else if(data_to_process.AP_data.dataType == DATATYPE_FW_UPDATE &&
+                fwu_confirm_action == FWU_CONFIRM_NONE) {
+        DPRINTF("FWU not downloaded, nothing to check\n");
+      } else if(data_to_process.AP_data.dataType == DATATYPE_FW_UPDATE &&
+                fwu_confirm_action == FWU_CONFIRM_FAILED_TO_START) {
+        DPRINTF("Couldn't start FWU, signaling failure\n");
+        oepl_radio_send_poll_with_reason(WAKEUP_REASON_FAILED_OTA_FW);
+      } else if(data_to_process.AP_data.dataType == DATATYPE_FW_UPDATE &&
+                fwu_confirm_action == FWU_CONFIRM_CHECK) {
         size_t highest_block;
         oepl_nvm_status_t status = oepl_fwu_get_highest_block_written(&highest_block);
         if(status == NVM_SUCCESS) {
           size_t file_blocks = data_to_process.AP_data.dataSize / 4096;
-          if(file_blocks % 4096) {
+          if(data_to_process.AP_data.dataSize % 4096) {
             file_blocks++;
           }
 
-          if(highest_block >= file_blocks - 1) {
+          if(file_blocks > 0 && highest_block >= file_blocks - 1) {
             status = oepl_fwu_check();
-            if(status == NVM_ERROR) {
+            // An md5 mismatch or missing metadata comes back as NVM_NOT_FOUND,
+            // which must not be applied either.
+            if(status != NVM_SUCCESS) {
               DPRINTF("Couldn't validate firmware, signaling failure\n");
               oepl_radio_send_poll_with_reason(WAKEUP_REASON_FAILED_OTA_FW);
               oepl_fwu_erase();
@@ -430,10 +448,14 @@ void oepl_app_process(void)
           } else {
             DPRINTF("Don't have all FWU blocks, signaling failure\n");
             oepl_radio_send_poll_with_reason(WAKEUP_REASON_FAILED_OTA_FW);
+            // We only get here when the download was aborted (e.g. a failed
+            // storage write). Start clean on the next attempt.
+            oepl_fwu_erase();
           }
         } else {
           DPRINTF("HW failure, signaling failure\n");
           oepl_radio_send_poll_with_reason(WAKEUP_REASON_FAILED_OTA_FW);
+          oepl_fwu_erase();
         }
       } else if(data_to_process.AP_data.dataType == DATATYPE_IMG_RAW_1BPP ||
                 data_to_process.AP_data.dataType == DATATYPE_IMG_RAW_2BPP ||
@@ -480,7 +502,7 @@ void oepl_app_process(void)
           blocks_in_file += 1;
         }
         bool is_last_block = datablock_in_progress.idx == blocks_in_file - 1;
-        size_t block_size = is_last_block ? data_to_process.AP_data.dataSize % 4096 : 4096;
+        size_t block_size = is_last_block ? data_to_process.AP_data.dataSize - (datablock_in_progress.idx * 4096) : 4096;
 
         // Which process was this data intended for?
         bool proceed = true;
@@ -727,23 +749,31 @@ static void application_state_transition(application_state_t new_state)
             } else {
               // we can't do this right now.
               DPRINTF("Failed to set upgrade meta\n");
+              fwu_confirm_action = FWU_CONFIRM_FAILED_TO_START;
               oepl_radio_acknowledge_action(data_to_process.AP_MAC, data_to_process.AP_PAN);
               new_state = AWAITING_CONFIRMATION;
             }
           } else if(status == NVM_ERROR) {
             // we can't do this right now.
             DPRINTF("FWU internal error, can't start\n");
+            fwu_confirm_action = FWU_CONFIRM_FAILED_TO_START;
             oepl_radio_acknowledge_action(data_to_process.AP_MAC, data_to_process.AP_PAN);
             new_state = AWAITING_CONFIRMATION;
           } else {
             if(staged_size == data_to_process.AP_data.dataSize && staged_md5 == data_to_process.AP_data.dataVer) {
               status = oepl_fwu_get_highest_block_written(&datablock_in_progress.idx);
-              if(status != NVM_SUCCESS) {
-                DPRINTF("Starting FWU, unsure about the blocks written\n");
-                datablock_in_progress.idx = 0;
-              } else if(datablock_in_progress.idx == 0) {
-                // Didn't get further than the first block or didn't start writing at all.
+              if(status != NVM_SUCCESS || datablock_in_progress.idx == 0) {
+                // Unsure about the blocks written, or didn't get further than
+                // the first block (or didn't start writing at all). Restart
+                // from block 0, which needs a freshly erased slot.
                 DPRINTF("Restarting FWU\n");
+                datablock_in_progress.idx = 0;
+                if(oepl_fwu_set_metadata(0xFFFF, data_to_process.AP_data.dataVer, data_to_process.AP_data.dataSize) != NVM_SUCCESS) {
+                  DPRINTF("Couldn't reset metadata\n");
+                  fwu_confirm_action = FWU_CONFIRM_FAILED_TO_START;
+                  oepl_radio_acknowledge_action(data_to_process.AP_MAC, data_to_process.AP_PAN);
+                  new_state = AWAITING_CONFIRMATION;
+                }
               } else {
                 size_t blocks_in_file = staged_size / 4096;
                 if(staged_size % 4096) {
@@ -752,6 +782,7 @@ static void application_state_transition(application_state_t new_state)
                 if(datablock_in_progress.idx >= blocks_in_file - 1) {
                   // Our previous process succeeded, go to confirmation and retrigger upgrade
                   DPRINTF("Already received this file fully\n");
+                  fwu_confirm_action = FWU_CONFIRM_CHECK;
                   oepl_radio_acknowledge_action(data_to_process.AP_MAC, data_to_process.AP_PAN);
                   new_state = AWAITING_CONFIRMATION;
                 } else {
@@ -769,6 +800,7 @@ static void application_state_transition(application_state_t new_state)
               } else {
                 // we can't do this right now.
                 DPRINTF("Couldn't reset metadata\n");
+                fwu_confirm_action = FWU_CONFIRM_FAILED_TO_START;
                 oepl_radio_acknowledge_action(data_to_process.AP_MAC, data_to_process.AP_PAN);
                 new_state = AWAITING_CONFIRMATION;
               }
@@ -783,6 +815,9 @@ static void application_state_transition(application_state_t new_state)
 
       // Start the download if we still want to proceed
       if(new_state == DOWNLOAD) {
+        if(data_to_process.AP_data.dataType == DATATYPE_FW_UPDATE) {
+          fwu_confirm_action = FWU_CONFIRM_CHECK;
+        }
         datablock = NULL;
         oepl_radio_request_datablock(datablock_in_progress);
       }
@@ -798,6 +833,7 @@ static void application_process_data(oepl_radio_data_indication_t* data)
   // Process it in the main loop to not make our stack depth go bonkers
   if(current_state == CONNECTED || current_state == BOOT || current_state == DISCONNECTED) {
     memcpy(&data_to_process, data, sizeof(*data));
+    fwu_confirm_action = FWU_CONFIRM_NONE;
     application_state_transition(DATA_AVAILABLE);
   } else {
     // We received a poll response while still processing the previous 
@@ -861,7 +897,7 @@ static bool application_process_image_block(size_t index, const uint8_t* data, s
     }
 
     for(size_t i = 0; i < img_blocks; i++) {
-      size_t this_block_size = i == img_blocks - 1 ? img_meta.size % 4096 : 4096;
+      size_t this_block_size = i == img_blocks - 1 ? img_meta.size - (i * 4096) : 4096;
       //Todo: do something about this cast?
       // -> We know we're using the radio buffer here which is mutable...
       memset(data, 0x12, this_block_size);
