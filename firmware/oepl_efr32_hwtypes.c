@@ -211,9 +211,10 @@ static const oepl_efr32xg22_pinconfig_t pinconfig_solum = {
 
 static const oepl_efr32xg22_ledconfig_t ledconfig_solum = {
   .white = GPIO_UNUSED,
-  .blue = {.port = gpioPortC, .pin = 5},
-  .red = {.port = gpioPortC, .pin = 6},
-  .green = {.port = gpioPortC, .pin = 7}
+  // Checked with the colours on an M3 2.9" BWRY (hwtype 0x2B)
+  .red = {.port = gpioPortC, .pin = 5},
+  .green = {.port = gpioPortC, .pin = 6},
+  .blue = {.port = gpioPortC, .pin = 7}
 };
 
 static const oepl_efr32xg22_nfcconfig_t nfcconfig_solum = {

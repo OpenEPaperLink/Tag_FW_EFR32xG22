@@ -20,10 +20,13 @@
 // -----------------------------------------------------------------------------
 
 /**************************************************************************//**
- * Start an LED flash sequence if no sequence is currently running.
- * 
- * Input is the 12-byte LED control payload as defined in
- * https://github.com/jjwbruijn/OpenEPaperLink/wiki/Led-control
+ * Start an LED pattern, replacing any pattern that is playing. A pattern with
+ * another mode than 1 (such as all zeroes) stops the LED.
+ *
+ * Input is the 12-byte LED control payload (struct ledFlash) as defined in
+ * https://github.com/OpenEPaperLink/OpenEPaperLink/wiki/Led-control
+ *
+ * Returns true if a pattern started playing.
  *****************************************************************************/
 bool oepl_led_flash_sequence(const uint8_t led_data[12]);
 
@@ -32,5 +35,10 @@ bool oepl_led_flash_sequence(const uint8_t led_data[12]);
  * is in progress, this call is a no-op.
  *****************************************************************************/
 void oepl_led_abort(void);
+
+/**************************************************************************//**
+ * Whether an LED pattern is playing.
+ *****************************************************************************/
+bool oepl_led_is_active(void);
 
 #endif
