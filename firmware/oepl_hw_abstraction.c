@@ -56,6 +56,7 @@
 static void em_cb(sl_power_manager_em_t from, sl_power_manager_em_t to);
 static void gpioint_cb(uint8_t pin, void* ctx);
 static void hardware_error_handler(void);
+static void watchdog_feed_timer_cb(sl_sleeptimer_timer_handle_t *handle, void *data);
 
 // -----------------------------------------------------------------------------
 //                                Global Variables
@@ -83,6 +84,14 @@ static bool is_devkit = false;
 // we can enter deepsleep.
 static sl_sleeptimer_timer_handle_t deepsleep_entry_timer_handle;
 static sl_sleeptimer_timer_handle_t nfc_poll_timer_handle;
+
+// The watchdog runs from the ULFRCO (1 kHz), also in EM2, and resets the chip
+// after 256k cycles (about 4.4 minutes) without a feed. The main loop feeds it.
+// A tag can sleep much longer than that, so the feed timer wakes the main loop
+// when it hasn't run for a minute.
+#define WATCHDOG_FEED_INTERVAL_MS (60 * 1000)
+static sl_sleeptimer_timer_handle_t watchdog_feed_timer_handle;
+static volatile bool watchdog_feed_due = false;
 
 // -----------------------------------------------------------------------------
 //                          Public Function Definitions
@@ -113,11 +122,32 @@ sl_power_manager_on_isr_exit_t app_sleep_on_isr_exit(void)
   // - button press
   // - application timer (todo)
   // - other subtask event, e.g. display SPI (todo)
-  if(oepl_radio_is_event_pending() || oepl_app_is_event_pending() || oepl_display_is_drawing()) {
+  if(oepl_radio_is_event_pending() || oepl_app_is_event_pending() || oepl_display_is_drawing() || watchdog_feed_due) {
     return SL_POWER_MANAGER_WAKEUP;
   } else {
     return SL_POWER_MANAGER_SLEEP;
   }
+}
+
+void oepl_hw_watchdog_feed(void)
+{
+  WDOGn_Feed(WDOG0);
+  watchdog_feed_due = false;
+  // Restarted on every feed, so the timer only wakes the tag when nothing
+  // else has for a minute.
+  sl_sleeptimer_restart_timer_ms(&watchdog_feed_timer_handle,
+                                 WATCHDOG_FEED_INTERVAL_MS,
+                                 watchdog_feed_timer_cb,
+                                 NULL, 0, SL_SLEEPTIMER_NO_HIGH_PRECISION_HF_CLOCKS_REQUIRED_FLAG);
+}
+
+static void watchdog_feed_timer_cb(sl_sleeptimer_timer_handle_t *handle, void *data)
+{
+  (void)handle;
+  (void)data;
+  // Only wake the main loop: feeding from this interrupt would keep the tag
+  // alive while the main loop hangs.
+  watchdog_feed_due = true;
 }
 
 static void nfc_poll_timer_cb(sl_sleeptimer_timer_handle_t *handle, void *data)
@@ -226,11 +256,20 @@ void oepl_hw_init(void)
   RMU_ResetCauseClear();
 
   if (resetCause & EMU_RSTCAUSE_WDOG0) {
-    DPRINTF("*** Rebooted due to catching a hardware fault ***\n");
+    DPRINTF("*** Rebooted by the watchdog (a hang, or a caught hardware fault) ***\n");
   }
 
   CMU_ClockEnable(cmuClock_WDOG0, true);
   CMU_ClockSelectSet(cmuClock_WDOG0, cmuSelect_ULFRCO);
+
+  // Arm the watchdog. It keeps counting in EM2, and stops while a debugger has
+  // the core halted.
+  WDOG_Init_TypeDef wdog_init = WDOG_INIT_DEFAULT;
+  wdog_init.em2Run = true;
+  wdog_init.em3Run = true;
+  wdog_init.perSel = wdogPeriod_256k;
+  WDOGn_Init(WDOG0, &wdog_init);
+  oepl_hw_watchdog_feed();
 
   // Setup flash
   if(tagconfig->hwtype == BRD4402B_WSTK ||
@@ -355,7 +394,9 @@ void oepl_hw_init(void)
   oepl_efr32xg22_displayparams_t displayconfig;
   bool is_valid = oepl_efr32xg22_get_displayparams(&displayconfig);
   if(!is_valid) {
-    DPRINTF("Error: no valid display configuration\n");
+    // Go to EM4: sleeping in EM2 forever would let the watchdog reset the tag
+    // over and over.
+    oepl_hw_crash(DBG_HW, false, "Error: no valid display configuration\n");
     while(1) {
       sl_power_manager_sleep();
     }

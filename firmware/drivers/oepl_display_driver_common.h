@@ -82,10 +82,15 @@ void oepl_display_driver_common_data(const uint8_t* data_buffer, size_t data_len
 void oepl_display_driver_common_data_multi(const uint8_t* data_buffer, size_t data_len, bool keep_cs_low, uint8_t cs_mask);
 void oepl_display_driver_common_dataread(uint8_t* data_buffer, size_t data_len, bool keep_cs_low);
 
+// Blocking frame output
 void oepl_display_scan_frame(uint8_t* xbuf, size_t bufsize, size_t xstart, size_t xbytes, size_t ystart, size_t ylines, int color, bool mirrorX, bool mirrorY);
-void oepl_display_scan_frame_async(uint8_t* xbuf, size_t bufsize, size_t xstart, size_t xbytes, size_t ystart, size_t ylines, int color, bool mirrorX, bool mirrorY, oepl_display_driver_common_callback_t cb_done);
 void oepl_display_scan_frame_multi(uint8_t* xbuf, size_t bufsize, size_t xstart, size_t xbytes, size_t ystart, size_t ylines, int color, bool mirrorX, bool mirrorY, uint8_t cs_mask);
+
+// Non-blocking frame output
+void oepl_display_scan_frame_async(uint8_t* xbuf, size_t bufsize, size_t xstart, size_t xbytes, size_t ystart, size_t ylines, int color, bool mirrorX, bool mirrorY, oepl_display_driver_common_callback_t cb_done);
 void oepl_display_scan_frame_async_multi(uint8_t* xbuf, size_t bufsize, size_t xstart, size_t xbytes, size_t ystart, size_t ylines, int color, bool mirrorX, bool mirrorY, uint8_t cs_mask, oepl_display_driver_common_callback_t cb_done);
+bool oepl_display_scan_is_running(void);
+void oepl_display_driver_wait_scan(void);
 
 void oepl_display_driver_wait(size_t timeout_ms);
 void oepl_display_driver_wait_busy(size_t timeout_ms, unsigned int expected_pin_state);

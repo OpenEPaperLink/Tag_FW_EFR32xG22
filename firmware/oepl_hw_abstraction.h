@@ -81,6 +81,11 @@ void oepl_hw_enter_deepsleep(void);
 void oepl_hw_flash_deepsleep(void);
 void oepl_hw_flash_wake(void);
 
+// ----------------------- Watchdog --------------------------------------------
+// Feed the watchdog. Called from the main loop, and from loops that keep the
+// main loop from running for a long time (such as waiting on the display).
+void oepl_hw_watchdog_feed(void);
+
 // ----------------------- Crash / debug ---------------------------------------
 void oepl_hw_reboot(void);
 void oepl_hw_crash(oepl_hw_debug_module_t module, bool reboot, const char* fmt, ...);

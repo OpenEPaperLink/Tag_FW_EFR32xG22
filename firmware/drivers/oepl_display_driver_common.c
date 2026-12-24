@@ -10,6 +10,7 @@
 #include "sl_sleeptimer.h"
 #include "gpiointerrupt.h"
 #include "sl_power_manager.h"
+#include "em_core.h"
 #include "oepl_drawing_capi.h"
 
 // -----------------------------------------------------------------------------
@@ -29,13 +30,15 @@
 #endif
 
 typedef struct {
-  uint8_t* buf;
+  uint8_t* buf[2];
   size_t bufsize;
   size_t xstart;
   size_t xbytes;
   size_t ystart;
   size_t ylines;
-  size_t cur_y;
+  volatile size_t lines_rendered;
+  volatile size_t lines_sent;
+  volatile bool stalled;
   int color;
   bool mirrorX;
   bool mirrorY;
@@ -53,8 +56,11 @@ static void busywait_timer_cb(sl_sleeptimer_timer_handle_t *handle, void *data);
 /// Internal callback for the busywait GPIO
 static void busywait_internal_cb(oepl_display_driver_common_event_t event);
 
-// Callback function for SPI driver
-static void spicb(struct SPIDRV_HandleData *handle, Ecode_t transferStatus, int itemsTransferred);
+/// Ends an async busy wait and passes the event on to its caller
+static void busywait_async_cb(oepl_display_driver_common_event_t event);
+
+static void render_scan_line(uint8_t* buf, size_t line);
+static void spicb(struct SPIDRV_HandleData *spi_handle, Ecode_t transferStatus, int itemsTransferred);
 
 // -----------------------------------------------------------------------------
 //                                Global Variables
@@ -68,7 +74,10 @@ static SPIDRV_HandleData_t handledata;
 static SPIDRV_Handle_t const handle = &handledata;
 
 static volatile oepl_display_driver_common_callback_t cb_after_busy = NULL;
+static volatile oepl_display_driver_common_callback_t cb_after_busy_async = NULL;
 static volatile oepl_display_driver_common_callback_t cb_after_scan = NULL;
+static volatile bool scan_running = false;
+static scan_parameters_t scan_parameters;
 
 // Busywait timer is responsible for waking up the system periodically to check
 // the busy pin.
@@ -76,9 +85,12 @@ static sl_sleeptimer_timer_handle_t busywait_timer_handle;
 static volatile bool busywait_timer_expired = false;
 static unsigned int pinstate_expected = 0;
 static volatile bool pinchange_detected = false;
-static scan_parameters_t scan_parameters = {
-  .buf = NULL
-};
+
+// A BUSY line that doesn't clear (a broken or missing panel) would keep the tag
+// awake forever. After this long the wait gives up, and later waits in the same
+// display session return straight away. The longest expected refresh is 120 s.
+#define BUSY_HARD_LIMIT_MS (180 * 1000)
+static bool busy_stuck = false;
 
 // -----------------------------------------------------------------------------
 //                          Public Function Definitions
@@ -154,6 +166,7 @@ static void _assert_command(void)
 void oepl_display_driver_common_activate(void)
 {
   oepl_display_driver_common_init();
+  busy_stuck = false;
 
   // Start with powering the display
   if(cfg->display->enable.port != gpioPortInvalid) {
@@ -381,29 +394,93 @@ void oepl_display_scan_frame_async(uint8_t* xbuf, size_t bufsize, size_t xstart,
   oepl_display_scan_frame_async_multi(xbuf, bufsize, xstart, xbytes, ystart, ylines, color, mirrorX, mirrorY, CS_LEADER, cb_done);
 }
 
+// Starts sending the frame and returns. The remaining lines are rendered by
+// oepl_display_driver_wait_scan(), since rendering reads the external flash
+// through blocking SPI calls that don't belong in the SPI interrupt. cb_done
+// gets SCAN_COMPLETE from interrupt context. xbuf *must* stay valid until then.
 void oepl_display_scan_frame_async_multi(uint8_t* xbuf, size_t bufsize, size_t xstart, size_t xbytes, size_t ystart, size_t ylines, int color, bool mirrorX, bool mirrorY, uint8_t cs_mask, oepl_display_driver_common_callback_t cb_done)
 {
-  cb_after_scan = cb_done;
-
-  if(scan_parameters.buf) {
+  if(scan_running) {
     oepl_hw_crash(DBG_DISPLAY, true, "Can't scan a new frame when another scan is still running\n");
   }
+  if(!xbuf) {
+    oepl_hw_crash(DBG_DISPLAY, true, "No line buffer given!\n");
+  }
 
-  scan_parameters.buf = xbuf;
+  // In case the previous scan wasn't waited for
+  free(scan_parameters.buf[1]);
+  scan_parameters.buf[1] = NULL;
+
+  if(ylines == 0) {
+    if(cb_done != NULL) {
+      cb_done(SCAN_COMPLETE);
+    }
+    return;
+  }
+
+  // Two buffers, so the next line renders while the previous one is sent
+  scan_parameters.buf[0] = xbuf;
+  scan_parameters.buf[1] = malloc(bufsize);
+  if(scan_parameters.buf[1] == NULL) {
+    oepl_hw_crash(DBG_DISPLAY, true, "Malloc ran out");
+  }
   scan_parameters.bufsize = bufsize;
   scan_parameters.xstart = xstart;
   scan_parameters.xbytes = xbytes;
   scan_parameters.ystart = ystart;
   scan_parameters.ylines = ylines;
-  scan_parameters.cur_y = ystart;
   scan_parameters.color = color;
   scan_parameters.mirrorX = mirrorX;
   scan_parameters.mirrorY = mirrorY;
   scan_parameters.cs_mask = cs_mask;
+  scan_parameters.lines_sent = 0;
+  scan_parameters.lines_rendered = 0;
+  scan_parameters.stalled = false;
+  cb_after_scan = cb_done;
 
-  // Kick off the operation
+  render_scan_line(scan_parameters.buf[0], 0);
+  scan_parameters.lines_rendered = 1;
+  if(ylines > 1) {
+    render_scan_line(scan_parameters.buf[1], 1);
+    scan_parameters.lines_rendered = 2;
+  }
+
+  scan_running = true;
   sl_power_manager_add_em_requirement(SL_POWER_MANAGER_EM1);
-  spicb(NULL, 0, 0);
+  _assert_data();
+  _assert_cs(cs_mask);
+  SPIDRV_MTransmit(handle, &scan_parameters.buf[0][xstart], xbytes, spicb);
+}
+
+bool oepl_display_scan_is_running(void)
+{
+  return scan_running;
+}
+
+void oepl_display_driver_wait_scan(void)
+{
+  scan_parameters_t* p = &scan_parameters;
+  while(scan_running) {
+    size_t next = p->lines_rendered;
+    // Line n goes into buf[n & 1], which is free once line n - 2 has been sent
+    if(next < p->ylines && next <= p->lines_sent + 1) {
+      render_scan_line(p->buf[next & 1], next);
+      CORE_DECLARE_IRQ_STATE;
+      CORE_ENTER_ATOMIC();
+      p->lines_rendered = next + 1;
+      if(p->stalled) {
+        p->stalled = false;
+        _assert_cs(p->cs_mask);
+        SPIDRV_MTransmit(handle, &p->buf[p->lines_sent & 1][p->xstart], p->xbytes, spicb);
+      }
+      CORE_EXIT_ATOMIC();
+    } else {
+      sl_power_manager_sleep();
+    }
+  }
+  free(p->buf[1]);
+  p->buf[1] = NULL;
+  oepl_hw_watchdog_feed();
 }
 
 void oepl_display_driver_wait(size_t timeout_ms)
@@ -418,6 +495,7 @@ void oepl_display_driver_wait(size_t timeout_ms)
   if(status == SL_STATUS_OK) {
     while(!busywait_timer_expired) {
       sl_power_manager_sleep();
+      oepl_hw_watchdog_feed();
     }
   } else {
     DPRINTF("Couldn't start timer for %ld ms, resorting to busywait\n", timeout_ms);
@@ -432,6 +510,10 @@ void oepl_display_driver_wait(size_t timeout_ms)
 
 void oepl_display_driver_wait_busy(size_t timeout_ms, unsigned int expected_pin_state)
 {
+  if(busy_stuck) {
+    return;
+  }
+
   uint32_t start_ticks = sl_sleeptimer_get_tick_count();
   cb_after_busy = busywait_internal_cb;
   switch(cfg->display->BUSY.port) {
@@ -452,27 +534,40 @@ void oepl_display_driver_wait_busy(size_t timeout_ms, unsigned int expected_pin_
   GPIO_IntClear(1<<(cfg->display->BUSY.pin));
   GPIO_IntEnable(1<<(cfg->display->BUSY.pin));
 
-  if(timeout_ms) {
-    sl_status_t status = sl_sleeptimer_restart_timer_ms(
-                          &busywait_timer_handle,
-                          timeout_ms,
-                          busywait_timer_cb,
-                          NULL, 0, SL_SLEEPTIMER_NO_HIGH_PRECISION_HF_CLOCKS_REQUIRED_FLAG);
-    if(status != SL_STATUS_OK) {
-      DPRINTF("Couldn't start sleeptimer!!!\n");
-    }
+  bool warned = (timeout_ms == 0);
+  if(timeout_ms == 0 || timeout_ms > BUSY_HARD_LIMIT_MS) {
+    timeout_ms = BUSY_HARD_LIMIT_MS;
   }
-  
+  sl_status_t status = sl_sleeptimer_restart_timer_ms(
+                        &busywait_timer_handle,
+                        timeout_ms,
+                        busywait_timer_cb,
+                        NULL, 0, SL_SLEEPTIMER_NO_HIGH_PRECISION_HF_CLOCKS_REQUIRED_FLAG);
+  if(status != SL_STATUS_OK) {
+    DPRINTF("Couldn't start sleeptimer!!!\n");
+  }
+
+
   while(GPIO_PinInGet(cfg->display->BUSY.port, cfg->display->BUSY.pin) != expected_pin_state) {
     sl_power_manager_sleep();
+    oepl_hw_watchdog_feed();
+    if(sl_sleeptimer_tick_to_ms(sl_sleeptimer_get_tick_count() - start_ticks) >= BUSY_HARD_LIMIT_MS) {
+      DPRINTF("Display still busy after %d s, giving up on it\n", BUSY_HARD_LIMIT_MS / 1000);
+      sl_sleeptimer_stop_timer(&busywait_timer_handle);
+      busy_stuck = true;
+      break;
+    }
     if(pinchange_detected) {
       DPRINTF("BUSY deasserted\n");
       sl_sleeptimer_stop_timer(&busywait_timer_handle);
       pinchange_detected = false;
     }
     if(busywait_timer_expired) {
-      DPRINTF("Display took longer than expected (>%dms) to clear busy\n", timeout_ms);
-      // Avoid printing endless, but keep waiting for signal
+      // Warn once, but keep waiting for the signal
+      if(!warned) {
+        DPRINTF("Display took longer than expected (>%dms) to clear busy\n", timeout_ms);
+        warned = true;
+      }
       busywait_timer_expired = false;
 
       // Avoid a potential lockup situation where we may end up not detecting the busy pin gone high
@@ -505,14 +600,48 @@ void oepl_display_driver_wait_busy(size_t timeout_ms, unsigned int expected_pin_
 
 void oepl_display_driver_wait_busy_async(oepl_display_driver_common_callback_t cb_idle, size_t timeout_ms, unsigned int expected_pin_state)
 {
+  if(busy_stuck) {
+    if(cb_idle != NULL) {
+      cb_idle(BUSY_TIMEOUT);
+    }
+    return;
+  }
+
+  if(timeout_ms == 0 || timeout_ms > BUSY_HARD_LIMIT_MS) {
+    timeout_ms = BUSY_HARD_LIMIT_MS;
+  }
+
+  switch(cfg->display->BUSY.port) {
+    case gpioPortA:
+    case gpioPortB:
+      break;
+    default:
+      sl_power_manager_add_em_requirement(SL_POWER_MANAGER_EM1);
+      break;
+  }
+
   pinstate_expected = expected_pin_state;
-  sl_sleeptimer_start_timer_ms(&busywait_timer_handle,
-                               timeout_ms,
-                               busywait_timer_cb,
-                               NULL, 0, SL_SLEEPTIMER_NO_HIGH_PRECISION_HF_CLOCKS_REQUIRED_FLAG);
-  cb_after_busy = cb_idle;
+  cb_after_busy_async = cb_idle;
+  cb_after_busy = busywait_async_cb;
+  sl_sleeptimer_restart_timer_ms(&busywait_timer_handle,
+                                 timeout_ms,
+                                 busywait_timer_cb,
+                                 NULL, 0, SL_SLEEPTIMER_NO_HIGH_PRECISION_HF_CLOCKS_REQUIRED_FLAG);
   GPIO_IntClear(1<<(cfg->display->BUSY.pin));
   GPIO_IntEnable(1<<(cfg->display->BUSY.pin));
+
+  // An edge that came before the interrupt was enabled would otherwise be missed
+  CORE_DECLARE_IRQ_STATE;
+  CORE_ENTER_ATOMIC();
+  if(cb_after_busy == busywait_async_cb
+     && GPIO_PinInGet(cfg->display->BUSY.port, cfg->display->BUSY.pin) == pinstate_expected) {
+    GPIO_IntDisable(1<<(cfg->display->BUSY.pin));
+    cb_after_busy = NULL;
+    CORE_EXIT_ATOMIC();
+    busywait_async_cb(BUSY_DEASSERTED);
+  } else {
+    CORE_EXIT_ATOMIC();
+  }
 }
 
 // -----------------------------------------------------------------------------
@@ -551,33 +680,74 @@ static void busywait_timer_cb(sl_sleeptimer_timer_handle_t *handle, void *data)
   }
 }
 
-static void spicb(struct SPIDRV_HandleData *handle, Ecode_t transferStatus, int itemsTransferred)
+static void busywait_async_cb(oepl_display_driver_common_event_t event)
 {
-  (void)transferStatus;
-  (void)itemsTransferred;
-  if(scan_parameters.cur_y >= scan_parameters.ystart + scan_parameters.ylines) {
-    // We're done
-    _deassert_cs(scan_parameters.cs_mask);
-    scan_parameters.buf = NULL;
-    cb_after_scan(SCAN_COMPLETE);
-    sl_power_manager_remove_em_requirement(SL_POWER_MANAGER_EM1);
+  sl_sleeptimer_stop_timer(&busywait_timer_handle);
+  GPIO_IntDisable(1<<(cfg->display->BUSY.pin));
+  cb_after_busy = NULL;
+  switch(cfg->display->BUSY.port) {
+    case gpioPortA:
+    case gpioPortB:
+      break;
+    default:
+      sl_power_manager_remove_em_requirement(SL_POWER_MANAGER_EM1);
+      break;
   }
+  oepl_display_driver_common_callback_t cb = cb_after_busy_async;
+  cb_after_busy_async = NULL;
+  if(cb != NULL) {
+    cb(event);
+  }
+}
 
-  _assert_data();
-  _assert_cs(scan_parameters.cs_mask);
-
-  // Todo: check whether this is actually safe to do in IRQ
-  memset(scan_parameters.buf, 0, scan_parameters.bufsize);
-  if(scan_parameters.mirrorY) {
-    C_renderDrawLine(scan_parameters.buf, scan_parameters.ystart + scan_parameters.ylines - (scan_parameters.cur_y - scan_parameters.ystart), scan_parameters.color);
+// Line n of the scan always lives in buf[n & 1]
+static void render_scan_line(uint8_t* buf, size_t n)
+{
+  const scan_parameters_t* p = &scan_parameters;
+  memset(buf, 0, p->bufsize);
+  if(p->mirrorY) {
+    C_renderDrawLine(buf, p->ystart + p->ylines - 1 - n, p->color);
   } else {
-    C_renderDrawLine(scan_parameters.buf, scan_parameters.cur_y, scan_parameters.color);
+    C_renderDrawLine(buf, p->ystart + n, p->color);
   }
-  if(scan_parameters.mirrorX) {
-    for(size_t i = 0; i < scan_parameters.xbytes; i++) {
-      scan_parameters.buf[scan_parameters.xstart + i] = SL_RBIT8(scan_parameters.buf[scan_parameters.xstart + i]);
+  if(p->mirrorX) {
+    uint8_t* line = &buf[p->xstart];
+    for(size_t i = 0; i < p->xbytes / 2; i++) {
+      uint8_t tmp = SL_RBIT8(line[i]);
+      line[i] = SL_RBIT8(line[p->xbytes - 1 - i]);
+      line[p->xbytes - 1 - i] = tmp;
+    }
+    if(p->xbytes & 1) {
+      line[p->xbytes / 2] = SL_RBIT8(line[p->xbytes / 2]);
     }
   }
-  scan_parameters.cur_y += 1;
-  SPIDRV_MTransmit(handle, &scan_parameters.buf[scan_parameters.xstart], scan_parameters.xbytes, spicb);
+}
+
+static void spicb(struct SPIDRV_HandleData *spi_handle, Ecode_t transferStatus, int itemsTransferred)
+{
+  (void)spi_handle;
+  (void)itemsTransferred;
+  scan_parameters_t* p = &scan_parameters;
+
+  _deassert_cs(p->cs_mask);
+  p->lines_sent++;
+
+  if(transferStatus != ECODE_EMDRV_SPIDRV_OK || p->lines_sent >= p->ylines) {
+    if(transferStatus != ECODE_EMDRV_SPIDRV_OK) {
+      DPRINTF("Async scan aborted at line %d: %x\n", p->lines_sent, transferStatus);
+    }
+    scan_running = false;
+    sl_power_manager_remove_em_requirement(SL_POWER_MANAGER_EM1);
+    if(cb_after_scan != NULL) {
+      cb_after_scan(SCAN_COMPLETE);
+    }
+    return;
+  }
+
+  if(p->lines_rendered > p->lines_sent) {
+    _assert_cs(p->cs_mask);
+    SPIDRV_MTransmit(handle, &p->buf[p->lines_sent & 1][p->xstart], p->xbytes, spicb);
+  } else {
+    p->stalled = true;
+  }
 }

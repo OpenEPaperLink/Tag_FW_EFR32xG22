@@ -166,6 +166,8 @@ void oepl_app_init(void)
  *****************************************************************************/
 void oepl_app_process(void)
 {
+  oepl_hw_watchdog_feed();
+
   // Service the radio first, since it may trigger one or more callbacks.
   if(oepl_radio_is_event_pending()) {
     oepl_radio_process();
