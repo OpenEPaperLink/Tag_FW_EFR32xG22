@@ -22,6 +22,7 @@ typedef struct {
   bool swapXY;                // Whether scan direction is top-bottom or left-right
   bool mirrorH;               // Mirror pixels in the scan line
   bool mirrorV;               // Load lines bottom-to-top instead of top-to-bottom
+  uint8_t ctrl_subtype;       // Detected SoluM controller subvariant (0 if N/A)
 } oepl_display_parameters_t;
 
 typedef void (*oepl_display_driver_init_t)(const oepl_display_parameters_t* params);

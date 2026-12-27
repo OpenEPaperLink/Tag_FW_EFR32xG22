@@ -221,6 +221,7 @@ typedef struct {
   bool mirrorX;
   bool mirrorY;
   oepl_efr32xg22_displaydriver_t ctrl;
+  uint8_t ctrl_subtype;
 } oepl_efr32xg22_displayparams_t;
 
 // Get the config structure for the hardware we're running on.
