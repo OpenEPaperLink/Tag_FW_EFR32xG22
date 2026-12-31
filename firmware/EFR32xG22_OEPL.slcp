@@ -51,6 +51,7 @@ source:
 # OEPL2 tag code (firmware/oepl2)
 - {path: 'oepl2/oepl2_crypto.c'}
 - {path: 'oepl2/oepl2_crypto_test.c'}
+- {path: 'oepl2/oepl2_store.c'}
 include:
 - path: 'boilerplate'
   file_list:
@@ -120,6 +121,7 @@ include:
   file_list:
     - {path: oepl2_defs.h}
     - {path: oepl2_crypto.h}
+    - {path: oepl2_store.h}
 sdk: {id: gecko_sdk, version: 4.4.1}
 toolchain_settings:
 - {value: debug, option: optimize}
