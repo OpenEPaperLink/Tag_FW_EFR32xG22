@@ -1,0 +1,871 @@
+/******************************************************************************
+ * The OEPL2 tag: pairing, scanning for an access point, checking in, and
+ * carrying out the AP's commands. This replaces Steven's OEPL1 application
+ * (oepl_app.c) and radio state machine (oepl_radio.c) in the build; the
+ * display, drawing, storage, LED and hardware code are the same.
+ *
+ * Spec: OEPL2_Protocol spec/04-tag-behaviour.md (the whole life of a tag),
+ * spec/05-checkin.md, spec/06-commands.md, spec/02-security.md.
+ * Reference: the nRF52811 M3 tag's main2.cpp, step by step (start(),
+ * pairStep(), scan(), checkin(), buildBody(), command(), runStep()). Its
+ * timers and limits are kept as they are.
+ *
+ * Structure: blocking, like both reference tags. oepl_app_process() (called
+ * from the main loop in boilerplate/main.c) does one step: a pairing attempt,
+ * or a scan and/or check-in, and then sleeps until the next one. Sleeping is
+ * the power manager's (EM2), woken by the sleep timer or a button.
+ *
+ * What is NOT here, on purpose (the first OEPL2 version carries over what the
+ * firmware did, nothing more; spec/07 "Features are advertised, never
+ * inferred", so the coordinator never sends these): REDRAW, MEASURE,
+ * STORAGE, DIAG, NAME, LABEL, SETUP, SEGMENTS, BOOT_UPDATE, RF_WAKE, NFC
+ * content, refresh modes. Images and firmware updates come in later commits.
+ *****************************************************************************/
+#include <stdio.h>
+#include <string.h>
+
+#include "em_device.h"
+#include "em_rmu.h"
+#include "rail.h"
+#include "sl_rail_util_init.h"
+#include "sl_sleeptimer.h"
+
+#include "oepl_app.h"
+#include "oepl_display.h"
+#include "oepl_hw_abstraction.h"
+#include "oepl_nvm.h"
+#include "oepl_radio.h"
+
+#include "oepl2_defs.h"
+#include "oepl2_crypto.h"
+#include "oepl2_ident.h"
+#include "oepl2_net.h"
+#include "oepl2_store.h"
+
+#define DPRINTF(...) oepl_hw_debugprint(DBG_APP, __VA_ARGS__)
+
+// -----------------------------------------------------------------------------
+//                       Timers and limits (spec/04, nRF tag)
+// -----------------------------------------------------------------------------
+static const uint8_t channels[4] = {OEPL2_CHANNEL_A, OEPL2_CHANNEL_B, OEPL2_CHANNEL_C, OEPL2_CHANNEL_D};
+
+#define MAX_INTERVAL   1800             // spec/04 "Intervals are capped at 30 minutes"
+#define MIN_INTERVAL   5
+#define MISS_RETRY_S   30               // spec/04 "4. Fail-over": after a missed round, at most 30 s
+#define FOLLOW_UP_S    5                // spec/04 "3. Check in": after a command, and after a button
+#define SCAN_PERIOD_S  (24UL * 3600)    // spec/04 "2. Scan": every 24 hours
+#define BATT_PERIOD_S  (4UL * 3600)     // spec/04 "6. Battery": every 4 hours
+#define NOSIG_S        1800UL           // spec/04 "5.": no check-in for 30 minutes: the no-signal icon
+#define PS_UNPAIRED_S  (24UL * 3600)    // spec/04 "5.": unpaired for 24 h: power-save
+#define PS_NOAP_S      (7UL * 24 * 3600) // spec/04 "5.": paired, no AP for a week: power-save
+#define BATT_LOW_MV    2450             // the low-battery flag (as the nRF tag and OEPL1)
+
+// CHECKIN TLVs still to send (spec/05: "only the TLVs the AP has not had yet")
+enum { P_CAPS = 1, P_WAKE = 2, P_BATT = 4, P_FW = 8, P_ALL = 15 };
+
+// spec/05 TLV 05: wake reasons and reset reasons
+enum { WAKE_TIMER = 0, WAKE_RF = 1, WAKE_GPIO = 2, WAKE_NFC = 3, WAKE_BOOT = 0xFF };
+enum { RESET_POWER_ON = 0, RESET_WATCHDOG = 1, RESET_SOFTWARE = 2 };
+
+// -----------------------------------------------------------------------------
+//                                    State
+// -----------------------------------------------------------------------------
+// Everything in RAM survives between check-ins (the chip sleeps in EM2), as on
+// the nRF tag: one struct, documented field by field.
+static struct {
+  bool paired;          // a key record exists
+  bool have_ap;         // an AP was found by a scan (or USE_AP)
+  bool ident_pending;   // send the identify packet before the next check-in
+  bool show_paired;     // show "paired" (the AP Found screen) after the next answered check-in
+  bool no_signal;       // the no-signal icon is on the screen
+
+  uint8_t channel;      // our AP's channel
+  uint8_t ap[8];        // our AP's MAC, air order
+  uint8_t ka[16];       // our key with that AP (spec/02: Ka = AES(Kt, "OEPL2AP" 00 | apMac))
+  int8_t ap_score;      // its round trip: the weaker of the two directions (dBm)
+  int8_t rssi;          // how we hear the AP (dBm)
+  uint8_t lqi;
+  int8_t ap_rssi;       // how the AP hears us
+  uint8_t misses;       // failed check-in rounds in a row
+  uint8_t no_ap;        // scans in a row without an AP
+
+  // pairing
+  char code[OEPL2_CODE_CHARS];
+  uint8_t kp[16];       // pairing key, from the code
+  uint8_t locked_ch;    // a coordinator answered JOIN_WAIT on this channel: poll only there
+  uint16_t locked_cycles;
+  uint16_t cycles;      // JOIN rounds so far
+  uint8_t join_rejects; // JOIN_ACCEPTs that didn't verify (a wrong code typed): sent in JOIN_REQ
+
+  uint16_t interval;    // check-in interval (s); 0: check in again at once
+  uint16_t soon;        // a one-time shorter interval (s), 0: none
+  uint32_t last_contact, unpaired_since, scan_at, batt_at;  // uptime, seconds
+
+  // What the next CHECKIN reports (spec/05)
+  uint8_t flags;        // OEPL2_CI_*
+  uint8_t pend;         // P_*
+  uint16_t ack_seq;     // the last command carried out
+  bool sent_valid;      // what the AP was told last is known:
+  uint16_t interval_sent, ack_sent;
+  int8_t rssi_sent;
+  uint8_t wake, reset_reason, button;
+  uint16_t battery;     // mV
+  int8_t temp;          // degrees C
+  bool low_batt;
+} S;
+
+static oepl2_keyrec_t key;
+
+// Set by the button interrupt (Steven's GPIO callback), read by the sleep
+static volatile uint32_t wake_events;
+#define WAKE_EV_BUTTON1 (1 << 0)
+#define WAKE_EV_BUTTON2 (1 << 1)
+#define WAKE_EV_GPIO    (1 << 2)
+#define WAKE_EV_NFC     (1 << 3)
+
+// -----------------------------------------------------------------------------
+//                                    Time
+// -----------------------------------------------------------------------------
+// Seconds since boot, from the 64-bit sleep timer count (no wrap in practice)
+static uint32_t up(void)
+{
+  uint64_t ms = 0;
+  sl_sleeptimer_tick64_to_ms(sl_sleeptimer_get_tick_count64(), &ms);
+  return (uint32_t)(ms / 1000);
+}
+
+static bool due(uint32_t at)
+{
+  return (int32_t)(up() - at) >= 0;
+}
+
+// -----------------------------------------------------------------------------
+//                           Buttons and other wakes
+// -----------------------------------------------------------------------------
+// Steven's GPIO callback (oepl_hw_init_gpio()), in interrupt context
+static void gpio_handler(oepl_hw_gpio_channel_t button, oepl_hw_gpio_event_t event)
+{
+  (void)event;
+  switch(button) {
+    case BUTTON_1: wake_events |= WAKE_EV_BUTTON1; break;
+    case BUTTON_2: wake_events |= WAKE_EV_BUTTON2; break;
+    case GENERIC_GPIO: wake_events |= WAKE_EV_GPIO; break;
+    case NFC_WAKE: wake_events |= WAKE_EV_NFC; break;
+  }
+}
+
+/**************************************************************************//**
+ * A wake that is not the timer (spec/04 "3. Check in"): report it in TLV 05
+ * at a check-in 5 s later. Debounced: wakes during those 5 s don't add
+ * check-ins; the first reason (and button) is the one reported.
+ * The OEPL1 firmware also showed a stored "button" image here; OEPL2 has no
+ * way to deliver such images, so that part has nothing to do.
+ *****************************************************************************/
+static void woken(void)
+{
+  static uint32_t burst_until;
+  uint32_t ev = wake_events;
+  wake_events = 0;
+  if(!ev || (int32_t)(up() - burst_until) < 0) {
+    return;
+  }
+  burst_until = up() + FOLLOW_UP_S;
+  if(ev & (WAKE_EV_BUTTON1 | WAKE_EV_BUTTON2 | WAKE_EV_GPIO)) {
+    S.wake = WAKE_GPIO;
+    S.button = (ev & WAKE_EV_BUTTON1) ? 1 : (ev & WAKE_EV_BUTTON2) ? 2 : 0;
+  } else {
+    S.wake = WAKE_NFC;
+    S.button = 0;
+  }
+  DPRINTF("OEPL2: woken (reason %d, button %d)\n", S.wake, S.button);
+  S.pend |= P_WAKE;
+  S.soon = FOLLOW_UP_S;
+  S.no_ap = 0;
+  S.cycles = 0;
+}
+
+// Sleep until the next step, or until a button
+static void app_sleep(uint32_t ms)
+{
+  DPRINTF("OEPL2: sleep %lu ms\n", (unsigned long)ms);
+  oepl2_sleep_ms_or(ms, &wake_events);
+  if(wake_events) {
+    woken();
+  } else if(!(S.pend & P_WAKE)) {
+    S.wake = WAKE_TIMER;  // a press the AP hasn't heard of yet is kept
+  }
+}
+
+// -----------------------------------------------------------------------------
+//                                Measurements
+// -----------------------------------------------------------------------------
+// Battery and temperature with Steven's code; reported in CHECKIN TLV 10
+// (spec/04 "6. Battery": at boot and every 4 hours).
+static void measure(void)
+{
+  uint16_t mv = 0;
+  int8_t t = 0;
+  oepl_hw_get_voltage(&mv, true);
+  oepl_hw_get_temperature(&t);
+  S.battery = mv;
+  S.temp = t;
+  S.low_batt = mv < BATT_LOW_MV;
+  S.batt_at = up() + BATT_PERIOD_S;
+  S.pend |= P_BATT;
+  DPRINTF("OEPL2: battery %u mV, %d C\n", mv, t);
+}
+
+// -----------------------------------------------------------------------------
+//                                   Pairing
+// -----------------------------------------------------------------------------
+// spec/02 "Pairing code and KDF": 15 random letters from 24 (no l and o), and
+// a check letter (Luhn mod 24) that lets the coordinator catch typing errors.
+static const char alphabet[] = "abcdefghijkmnpqrstuvwxyz";
+
+static int alpha_index(char c)
+{
+  return (int)(strchr(alphabet, c) - alphabet);
+}
+
+static char luhn_check(const char* s, int n)
+{
+  int factor = 2, sum = 0;
+  while(n--) {
+    int add = factor * alpha_index(s[n]);
+    factor = 3 - factor;
+    sum = (sum + add / 24 + add % 24) % 24;
+  }
+  return alphabet[(24 - sum) % 24];
+}
+
+// Random letters from the radio's entropy source (RAIL_GetRadioEntropy, as
+// oepl_radio_init() uses it); bytes of 240 and up are dropped so every letter
+// is equally likely.
+static void make_code(char code[OEPL2_CODE_CHARS])
+{
+  RAIL_Handle_t rail = sl_rail_util_get_handle(SL_RAIL_UTIL_HANDLE_INST0);
+  for(int n = 0; n < 15;) {
+    uint8_t r;
+    if(RAIL_GetRadioEntropy(rail, &r, 1) == 1 && r < 240) {
+      code[n++] = alphabet[r % 24];
+    }
+  }
+  code[15] = luhn_check(code, 15);
+}
+
+/**************************************************************************//**
+ * One JOIN_REQ on channel ch and a 30 ms listen (spec/04 "1. Unpaired").
+ * Returns 0: nobody answered, 1: a coordinator waits for the code here
+ * (JOIN_WAIT, or an accept that didn't verify), 2: paired.
+ *****************************************************************************/
+static int join_attempt(uint8_t ch)
+{
+  oepl2_frame_t f;
+  uint16_t w, h;
+  uint8_t turns, planes;
+  oepl2_ident_picture(&w, &h, &turns, &planes);
+
+  oepl2_net_radio_on(ch);
+  oepl2_net_send_join_req(oepl_hw_get_hwid(), OEPL2_FW_VERSION, w, h, oepl2_ident_colors(), S.join_rejects);
+  uint32_t t = oepl2_ms();
+  while(oepl2_net_receive(&f, t, 30)) {
+    if(f.type == OEPL2_MSG_JOIN_WAIT) {
+      DPRINTF("OEPL2 join: a coordinator on channel %d waits for the code\n", ch);
+      return 1;
+    }
+    if(f.type != OEPL2_MSG_JOIN_ACCEPT) {
+      continue;
+    }
+    // JOIN_ACCEPT: Kt(16) netId(8) channel interval(2) rsv, sealed under Kp.
+    // An accept that doesn't verify means the user typed another tag's code
+    // (or a typo): count it, so the coordinator sees it and asks again.
+    if(!oepl2_net_open(&f, S.kp, OEPL2_KEYID_PAIR) || f.len < 27) {
+      S.join_rejects++;
+      DPRINTF("OEPL2 join: an accept that doesn't verify (wrong code entered?)\n");
+      return 1;
+    }
+    memset(&key, 0, sizeof(key));
+    memcpy(key.kt, f.body, 16);
+    memcpy(key.net_id, &f.body[16], 8);
+    key.channel = f.body[24];
+    key.interval = oepl2_rd16(&f.body[25]);
+    if(!oepl2_store_put_key(&key)) {
+      DPRINTF("OEPL2 join: storing the key failed\n");
+      return 1;
+    }
+    // The pairing code is used up (spec/02: a new pairing shows a new code)
+    oepl2_store_forget_code();
+    return 2;
+  }
+  return 0;
+}
+
+// From now on the tag is paired: start checking in
+static void start_run(void)
+{
+  S.paired = true;
+  S.channel = key.channel;
+  S.interval = key.interval ? key.interval : 30;
+  S.last_contact = up();
+}
+
+// Power-save (spec/04 "5."): the radio stays off. Steven's deep sleep (EM4)
+// does exactly that; only a button, the NFC field or a power cycle wakes it,
+// and every wake from EM4 is a reboot (the spec's "only a reboot ends it").
+static void power_save(void)
+{
+  DPRINTF("OEPL2: no network for too long, sleeping\n");
+  oepl2_net_radio_off();
+  oepl_display_show_infoscreen(INFOSCREEN_DEEPSLEEP);
+  oepl_hw_enter_deepsleep();
+  while(1) {
+    oepl2_sleep_ms(1000);  // until the deep sleep takes over
+  }
+}
+
+/**************************************************************************//**
+ * One round of pairing (spec/04 "1. Unpaired"), as the nRF tag's pairStep():
+ * JOIN_REQ on every channel; once a coordinator has answered on one, only
+ * there, every 3 s (for 10 minutes). Returns the time until the next round.
+ *****************************************************************************/
+static uint32_t pair_step(void)
+{
+  int r = 0;
+  if(S.locked_ch) {
+    r = join_attempt(S.locked_ch);
+    if(r != 2 && ++S.locked_cycles > 200) {
+      S.locked_ch = 0;  // 10 minutes without the code: back to all channels
+    }
+  } else {
+    for(int i = 0; i < 4 && !r; i++) {
+      r = join_attempt(channels[i]);
+      if(r == 1) {
+        S.locked_ch = channels[i];
+        S.locked_cycles = 0;
+      }
+    }
+  }
+  oepl2_net_radio_off();
+
+  if(r == 2) {
+    DPRINTF("OEPL2 join: PAIRED, channel %d, interval %d s\n", key.channel, key.interval);
+    start_run();
+    S.flags |= OEPL2_CI_PAIRED;
+    // spec/04 step 4: the screen comes after the first check-in has been
+    // answered; until then the pairing code stays on the screen.
+    S.show_paired = true;
+    S.pend = P_ALL;
+    memset(S.code, 0, sizeof(S.code));
+    memset(S.kp, 0, sizeof(S.kp));
+    return 0;
+  }
+  S.cycles++;
+  if(due(S.unpaired_since + PS_UNPAIRED_S)) {
+    power_save();
+  }
+  // 3 s on a coordinator's channel; else 10 s, after 10 minutes 1 min, after
+  // 70 minutes 10 min (the nRF tag's back-off)
+  return S.locked_ch ? 3000 : S.cycles < 60 ? 10000 : S.cycles < 120 ? 60000 : 600000;
+}
+
+// -----------------------------------------------------------------------------
+//                                 Scanning
+// -----------------------------------------------------------------------------
+/**************************************************************************//**
+ * DISCOVER on every channel, 60 ms each (spec/04 "2. Scan"). Each AP_HERE is
+ * verified with Ka for the AP that sent it (an AP without our key can't
+ * answer), and the AP with the best round trip wins: the weaker of how we
+ * hear it and how it hears us. A periodic or commanded scan moves only for an
+ * AP at least 3 dB better. The channel used is the one the AP announces.
+ *****************************************************************************/
+static bool scan(void)
+{
+  oepl2_frame_t f;
+  uint8_t ka[16], best_ka[16], best_ap[8], best_ch = 0, best_lqi = 0;
+  int8_t best = -128;
+
+  for(int i = 0; i < 4; i++) {
+    oepl2_net_radio_on(channels[i]);
+    uint32_t ctr = oepl2_net_send_discover(), t = oepl2_ms();
+    while(oepl2_net_receive(&f, t, 60)) {
+      if(f.type != OEPL2_MSG_AP_HERE) {
+        continue;
+      }
+      // AP_HERE: echoCtr(4) channel apRssi apLqi nTags
+      oepl2_derive_ka(key.kt, f.src, ka);
+      if(!oepl2_net_open(&f, ka, OEPL2_KEYID_TAG) || f.len < 7 || oepl2_rd32(f.body) != ctr) {
+        continue;
+      }
+      int8_t there = (int8_t)f.body[5], score = there < f.rssi ? there : f.rssi;
+      DPRINTF("OEPL2 scan: AP on channel %d, we hear %d dBm, it hears %d dBm\n", f.body[4], f.rssi, there);
+      if(score <= best) {
+        continue;
+      }
+      best = score;
+      best_ch = f.body[4];
+      best_lqi = f.lqi;
+      memcpy(best_ap, f.src, 8);
+      memcpy(best_ka, ka, 16);
+    }
+  }
+  oepl2_net_radio_off();
+  if(!best_ch) {
+    return false;
+  }
+
+  if(S.have_ap && memcmp(best_ap, S.ap, 8) == 0) {
+    S.ap_score = best;
+  } else if(!S.have_ap || best >= S.ap_score + 3) {
+    memcpy(S.ap, best_ap, 8);
+    memcpy(S.ka, best_ka, 16);
+    S.ap_score = best;
+    S.channel = best_ch;
+    S.lqi = best_lqi;
+    S.ident_pending = true;  // spec/07: identify after choosing a new AP
+    if(key.channel != best_ch) {
+      key.channel = best_ch;  // for the next boot
+      oepl2_store_put_key(&key);
+    }
+  }
+  DPRINTF("OEPL2 scan: AP on channel %d, round trip %d dBm\n", S.channel, S.ap_score);
+  return true;
+}
+
+// -----------------------------------------------------------------------------
+//                                 Checking in
+// -----------------------------------------------------------------------------
+static uint8_t* tlv(uint8_t* p, uint8_t type, uint8_t len, const void* v)
+{
+  *p++ = type;
+  *p++ = len;
+  memcpy(p, v, len);
+  return p + len;
+}
+
+/**************************************************************************//**
+ * The CHECKIN body (spec/05): the flags, then only what the AP has not had
+ * yet. A TLV counts as delivered when the check-in carrying it got an
+ * answer; until then the next check-in carries it again.
+ *****************************************************************************/
+static uint8_t build_body(uint8_t* b, bool* with_rssi)
+{
+  uint8_t* p = b;
+  uint8_t t[4];
+
+  *p++ = S.flags | (S.low_batt ? OEPL2_CI_LOW_BATT : 0);
+
+  // 02: the interval we run with: after boot, and when it changed
+  if(!S.sent_valid || S.interval != S.interval_sent) {
+    oepl2_wr16(t, S.interval);
+    p = tlv(p, OEPL2_CI_TLV_INTERVAL, 2, t);
+  }
+  // 04: capabilities, after boot: 01 battery voltage from a gauge (measured)
+  if(S.pend & P_CAPS) {
+    t[0] = 0x01;
+    p = tlv(p, OEPL2_CI_TLV_CAPS, 1, t);
+  }
+  // 05: wake reason, reset reason and button
+  if(S.pend & P_WAKE) {
+    t[0] = S.wake;
+    t[1] = S.reset_reason;
+    t[2] = S.button;
+    p = tlv(p, OEPL2_CI_TLV_WAKE, S.wake == WAKE_GPIO ? 3 : 2, t);
+  }
+  // 10: battery and temperature, after each measurement
+  if(S.pend & P_BATT) {
+    oepl2_wr16(t, S.battery);
+    t[2] = (uint8_t)S.temp;
+    p = tlv(p, OEPL2_CI_TLV_BATTERY, 3, t);
+  }
+  // 11: how we hear the AP: after boot, and when it moved by 3 dB or more
+  int d = S.rssi - S.rssi_sent;
+  *with_rssi = !S.sent_valid || d >= 3 || d <= -3;
+  if(*with_rssi) {
+    t[0] = (uint8_t)S.rssi;
+    t[1] = S.lqi;
+    p = tlv(p, OEPL2_CI_TLV_SIGNAL, 2, t);
+  }
+  // 13: firmware version, after boot
+  if(S.pend & P_FW) {
+    oepl2_wr16(t, OEPL2_FW_VERSION);
+    p = tlv(p, OEPL2_CI_TLV_FW, 2, t);
+  }
+  // 14: the last command carried out, when it changed (the AP then drops it)
+  if(!S.sent_valid || S.ack_seq != S.ack_sent) {
+    oepl2_wr16(t, S.ack_seq);
+    p = tlv(p, OEPL2_CI_TLV_ACK, 2, t);
+  }
+  return (uint8_t)(p - b);
+}
+
+/**************************************************************************//**
+ * Carry out the command in a REPLY (spec/06). body: echoCtr(4) interval(2)
+ * cmdSeq(2) apRssi apLqi cmd args...
+ * A command is carried out once only (by cmdSeq), then acknowledged in the
+ * next check-in's TLV 14. Commands this firmware doesn't take are not
+ * acknowledged: the coordinator only sends what the identify packet offers.
+ *****************************************************************************/
+static void command(const uint8_t* body, uint8_t n)
+{
+  uint16_t seq = oepl2_rd16(&body[6]);
+  uint8_t cmd = body[10];
+  const uint8_t* a = &body[11];
+
+  if(!cmd || (seq && seq == S.ack_seq)) {
+    return;  // nothing, or carried out already
+  }
+  DPRINTF("OEPL2 cmd: %d (seq %d)\n", cmd, seq);
+  switch(cmd) {
+    case OEPL2_CMD_UNPAIR:
+      // Forget the key and the code: the next start shows a new code.
+      // (UNPAIR can't be acknowledged across the reset; the AP drops it once sent.)
+      oepl2_store_forget();
+      oepl_hw_reboot();
+      break;
+    case OEPL2_CMD_REBOOT:
+      oepl_hw_reboot();
+      break;
+    case OEPL2_CMD_CHANNEL:
+      // ch: move to this channel (spec/06 says the coordinator doesn't use it)
+      if(n >= 12 && a[0] >= 11 && a[0] <= 26) {
+        key.channel = S.channel = a[0];
+        oepl2_store_put_key(&key);
+        S.have_ap = false;
+      }
+      break;
+    case OEPL2_CMD_USE_AP:
+      // apMac(8) channel: move to another AP, and identify there
+      if(n >= 20 && a[8] >= 11 && a[8] <= 26) {
+        memcpy(S.ap, a, 8);
+        oepl2_derive_ka(key.kt, S.ap, S.ka);
+        S.channel = a[8];
+        S.ident_pending = true;
+      }
+      break;
+    case OEPL2_CMD_IDENTIFY:
+      S.ident_pending = true;
+      break;
+    case OEPL2_CMD_SCAN:
+      S.scan_at = up();
+      break;
+    default:
+      DPRINTF("OEPL2 cmd: %d not supported, not acknowledged\n", cmd);
+      return;
+  }
+  S.ack_seq = seq;
+  S.soon = FOLLOW_UP_S;  // spec/04: after a command, check in again after 5 s
+}
+
+/**************************************************************************//**
+ * One check-in round (spec/04 "3. Check in", spec/05 "ACK or REPLY"): up to 3
+ * attempts. Each seals a CHECKIN with only the new TLVs, sends it and waits
+ * 40 ms for the AP's ACK (plain, its 8-byte token must match the one sealing
+ * gave us) or REPLY (sealed, echoing our counter).
+ *****************************************************************************/
+static bool checkin(void)
+{
+  oepl2_frame_t f;
+  uint8_t body[64], token[8];
+
+  oepl2_net_radio_on(S.channel);
+  for(int attempt = 0; attempt < 3; attempt++) {
+    bool with_rssi;
+    uint8_t n = build_body(body, &with_rssi), got = 0;
+    uint32_t ctr = oepl2_net_seal(OEPL2_MSG_CHECKIN, S.ap, S.ka, OEPL2_KEYID_TAG, body, n, token);
+    bool sent = oepl2_net_send_sealed();
+    uint32_t t = oepl2_ms();
+    while(!got && oepl2_net_receive(&f, t, 40)) {
+      if(memcmp(f.src, S.ap, 8) != 0) {
+        continue;
+      }
+      // ACK: token(8) apRssi
+      if(f.type == OEPL2_MSG_ACK && f.len >= 8 && memcmp(f.body, token, 8) == 0) {
+        got = 2;
+      }
+      // REPLY: echoCtr(4) interval(2) cmdSeq(2) apRssi apLqi cmd args...
+      if(f.type == OEPL2_MSG_REPLY && oepl2_net_open(&f, S.ka, OEPL2_KEYID_TAG) && f.len >= 11
+         && oepl2_rd32(f.body) == ctr) {
+        got = 1;
+      }
+    }
+    if(!got) {
+      DPRINTF("OEPL2 ci: %s (counter %08lx)\n", sent ? "no answer" : "channel busy", (unsigned long)ctr);
+      continue;
+    }
+
+    // The AP has everything this check-in carried
+    if(with_rssi) {
+      S.rssi_sent = S.rssi;
+    }
+    S.rssi = f.rssi;
+    S.lqi = f.lqi;
+    S.last_contact = up();
+    S.interval_sent = S.interval;
+    S.ack_sent = S.ack_seq;
+    S.pend = 0;
+    S.sent_valid = true;
+    S.flags = 0;
+    DPRINTF("OEPL2 ci: %s, attempt %d, %d dBm, lqi %d\n", got == 2 ? "ack" : "reply", attempt + 1, f.rssi, f.lqi);
+
+    if(got == 2) {
+      if(f.len >= 9) {
+        S.ap_rssi = (int8_t)f.body[8];
+      }
+    } else {
+      uint16_t iv = oepl2_rd16(&f.body[4]);
+      S.interval = iv < MIN_INTERVAL ? MIN_INTERVAL : iv > MAX_INTERVAL ? MAX_INTERVAL : iv;
+      S.ap_rssi = (int8_t)f.body[8];
+      // Copy the command out of the receive ring: the ring slot goes back to
+      // the radio with the next frame
+      uint8_t copy[64];
+      uint8_t len = f.len < sizeof(copy) ? f.len : sizeof(copy);
+      memcpy(copy, f.body, len);
+      oepl2_net_radio_off();
+      command(copy, len);
+    }
+    oepl2_net_radio_off();
+    return true;
+  }
+  oepl2_net_radio_off();
+  return false;
+}
+
+// -----------------------------------------------------------------------------
+//                                The screens
+// -----------------------------------------------------------------------------
+// After the first answered check-in (spec/04 step 4): "paired". Steven's
+// "AP Found" screen says just that, with the AP and the signal.
+static void show_paired(void)
+{
+  if(!S.show_paired) {
+    return;
+  }
+  S.show_paired = false;
+  oepl_display_set_overlay(ICON_NOT_CONNECTED, false);
+  oepl_display_show_infoscreen(INFOSCREEN_BOOT_FOUND_AP);
+}
+
+// No check-in for 30 minutes (spec/04 "5."): the no-signal icon, as the OEPL1
+// firmware put it on when orphaned: Steven's display redraws what is on the
+// screen with the icon.
+static void lost_ap(void)
+{
+  if(S.no_signal || !due(S.last_contact + NOSIG_S)) {
+    return;
+  }
+  DPRINTF("OEPL2: no access point for %lu s\n", (unsigned long)(up() - S.last_contact));
+  S.no_signal = true;
+  oepl_display_set_overlay(ICON_NOT_CONNECTED, true);
+  oepl_display_draw(NULL);
+}
+
+// The first answered check-in after losing the AP takes the icon away
+static void found_ap(void)
+{
+  if(!S.no_signal) {
+    return;
+  }
+  S.no_signal = false;
+  oepl_display_set_overlay(ICON_NOT_CONNECTED, false);
+  oepl_display_draw(NULL);
+}
+
+/**************************************************************************//**
+ * One step of a paired tag, as the nRF tag's runStep(): scan when there is no
+ * AP (or the daily scan is due), identify when needed, check in. Returns the
+ * time until the next step.
+ *****************************************************************************/
+static uint32_t run_step(void)
+{
+  if(!S.have_ap || due(S.scan_at)) {
+    S.have_ap = scan() || S.have_ap;
+    S.scan_at = up() + SCAN_PERIOD_S;
+    if(!S.have_ap) {
+      // spec/04 "5.": a scan every 1 min (5 times), every 5 min (5 times),
+      // then every 10 min; a week without an AP: power-save
+      if(S.no_ap < 255) {
+        S.no_ap++;
+      }
+      uint32_t ms = S.no_ap <= 5 ? 60000 : S.no_ap <= 10 ? 300000 : 600000;
+      DPRINTF("OEPL2 scan: no access point, next try in %lu s\n", (unsigned long)(ms / 1000));
+      if(due(S.last_contact + PS_NOAP_S)) {
+        power_save();
+      }
+      lost_ap();
+      return ms;
+    }
+    S.no_ap = 0;
+  }
+
+  if(S.ident_pending) {
+    oepl2_net_radio_on(S.channel);
+    if(oepl2_ident_send(S.ap, S.ka)) {
+      S.ident_pending = false;
+    }
+    oepl2_net_radio_off();
+  }
+
+  if(checkin()) {
+    S.misses = 0;
+    found_ap();
+    if(S.interval) {
+      show_paired();  // (0: there is something to report first)
+    }
+    if(!S.interval) {
+      return 0;
+    }
+  } else if(++S.misses >= 3) {
+    // spec/04 "4. Fail-over": 3 failed rounds lead to a scan
+    S.have_ap = false;
+    S.misses = 0;
+    return 0;
+  }
+
+  uint32_t s = S.soon ? S.soon : S.interval;
+  S.soon = 0;
+  if(S.misses) {
+    if(s > MISS_RETRY_S) {
+      s = MISS_RETRY_S;  // the interval itself stays
+    }
+    lost_ap();
+  }
+  return s * 1000;
+}
+
+// -----------------------------------------------------------------------------
+//                       oepl_app.h: start and main loop
+// -----------------------------------------------------------------------------
+void oepl_app_init(void)
+{
+  // The reset cause, before oepl_hw_init() reads and clears it
+  uint32_t cause = RMU_ResetCauseGet();
+
+  oepl_hw_init();  // Steven's hardware set-up: debug output, NVM, display, ...
+  oepl2_net_init();
+
+  memset(&S, 0, sizeof(S));
+  S.wake = WAKE_BOOT;
+  S.flags = OEPL2_CI_BOOT;
+  S.pend = P_ALL;
+  S.reset_reason = (cause & EMU_RSTCAUSE_WDOG0) ? RESET_WATCHDOG
+                 : (cause & EMU_RSTCAUSE_SYSREQ) ? RESET_SOFTWARE : RESET_POWER_ON;
+  printf("OEPL2 " OEPL2_BUILD " %04x\n", OEPL2_FW_VERSION);
+
+#ifdef OEPL2_CRYPTO_SELFTEST
+  oepl2_crypto_selftest();
+#endif
+
+  // A new epoch before anything is sent (spec/02 "Stored before use"). This
+  // may drop the key (used up, or lost): the key is read after it.
+  uint16_t epoch = oepl2_store_next_epoch();
+  if(!epoch) {
+    // Without a stored counter nothing may be sent. Steven's crash handler
+    // reboots after a while; a power cycle tries again.
+    oepl_hw_crash(DBG_APP, true, "OEPL2: the message counter can't be stored\n");
+  }
+  oepl2_net_ctr = (uint32_t)epoch << 16;
+
+  measure();
+  S.unpaired_since = up();
+  oepl_hw_init_gpio(gpio_handler);
+
+  if(oepl2_store_get_key(&key)) {
+    DPRINTF("OEPL2: paired, channel %d, epoch %u\n", key.channel, epoch);
+    start_run();
+    // Steven's boot screen, unless "fast boot" is set, as the OEPL1 firmware
+    // did; "paired" (AP Found) follows after the first answered check-in.
+    uint8_t fastboot = 0;
+    if(oepl_nvm_setting_get(OEPL_ENABLE_FASTBOOT, &fastboot, sizeof(fastboot)) != NVM_SUCCESS || !fastboot) {
+      oepl_display_show_infoscreen(INFOSCREEN_BOOT);
+    }
+    S.show_paired = true;
+    return;
+  }
+
+  // Unpaired: show the pairing code (spec/04 "1. Unpaired"). The code is kept
+  // until it is used, so a reboot shows the same one.
+  if(!oepl2_store_get_code(S.code)) {
+    make_code(S.code);
+    oepl2_store_put_code(S.code);
+  }
+  printf("OEPL2: pairing code %.4s-%.4s-%.4s-%.4s, epoch %u\n", S.code, S.code + 4, S.code + 8, S.code + 12, epoch);
+  oepl2_derive_kp(S.code, oepl2_self_mac, S.kp);
+  oepl_display_set_pairing_code(S.code);
+  oepl_display_show_infoscreen(INFOSCREEN_PAIRING);
+}
+
+// True while oepl_app_process() runs (see oepl_app_is_event_pending())
+static bool in_process;
+
+void oepl_app_process(void)
+{
+  in_process = true;
+  if(due(S.batt_at)) {
+    measure();
+  }
+  uint32_t ms = S.paired ? run_step() : pair_step();
+  if(ms) {
+    app_sleep(ms);
+  }
+  in_process = false;
+}
+
+/**************************************************************************//**
+ * Whether the main loop must run oepl_app_process() again instead of sleeping.
+ *
+ * The OEPL2 app sleeps inside oepl_app_process() (app_sleep(), and the short
+ * waits in oepl2_net.c), and the main loop in boilerplate/main.c calls
+ * sl_power_manager_sleep() once more after it returns. The power manager asks
+ * this function (through app_is_ok_to_sleep() in oepl_hw_abstraction.c)
+ * whether that is allowed:
+ * - outside oepl_app_process(): no, the next step is due at once (the app's
+ *   own sleep already took the time); without this the chip would sleep in
+ *   the main loop with nothing left to wake it;
+ * - inside it: yes, unless a button was pressed (that ends app_sleep()).
+ *****************************************************************************/
+bool oepl_app_is_event_pending(void)
+{
+  return !in_process || wake_events != 0;
+}
+
+// -----------------------------------------------------------------------------
+//          What the rest of the firmware still asks of the radio module
+// -----------------------------------------------------------------------------
+// oepl_display.c and oepl_hw_abstraction.c call these three functions of the
+// OEPL1 radio interface (oepl_radio.h); with oepl_radio.c out of the build,
+// they are answered here, with the same meaning.
+
+// The power manager's wake-up hooks: whether the main loop has to run
+bool oepl_radio_is_event_pending(void)
+{
+  return oepl2_net_event_pending();
+}
+
+// Our MAC for the screens, most significant byte first (as oepl_radio.c's
+// get_mac_be(): the reverse of the air order)
+void oepl_radio_get_mac(uint8_t mac[8])
+{
+  for(int i = 0; i < 8; i++) {
+    mac[i] = oepl2_self_mac[7 - i];
+  }
+}
+
+// The AP we talk to, for the "AP Found" screen (same byte order as OEPL1:
+// air order; oepl_display.c prints it from the last byte down)
+bool oepl_radio_get_ap_link(uint8_t* channel, uint8_t AP_mac[8], uint8_t* lqi, int8_t* rssi)
+{
+  if(!S.paired || !S.have_ap) {
+    return false;
+  }
+  *channel = S.channel;
+  memcpy(AP_mac, S.ap, 8);
+  *lqi = S.lqi;
+  *rssi = S.rssi;
+  return true;
+}
+
+// RAIL's single event callback, from interrupt context (see oepl2_net.c)
+void sl_rail_util_on_event(RAIL_Handle_t rail_handle, RAIL_Events_t events)
+{
+  oepl2_net_rail_event(rail_handle, events);
+}

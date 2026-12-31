@@ -28,7 +28,8 @@ typedef enum {
   INFOSCREEN_WAKEUP_BUTTON2,
   INFOSCREEN_WAKEUP_GPIO,
   INFOSCREEN_WAKEUP_NFC,
-  INFOSCREEN_WAKEUP_RFWAKE
+  INFOSCREEN_WAKEUP_RFWAKE,
+  INFOSCREEN_PAIRING        // OEPL2: the pairing code, see oepl_display_set_pairing_code()
 } oepl_display_infoscreen_t;
 
 typedef void (*oepl_display_draw_done_cb_t)(void);
@@ -77,6 +78,12 @@ void oepl_display_show_image(size_t img_idx);
  * with oepl_display_draw().
  *****************************************************************************/
 void oepl_display_show_infoscreen(oepl_display_infoscreen_t screen);
+
+/**************************************************************************//**
+ * OEPL2: set the pairing code INFOSCREEN_PAIRING shows: 16 letters (15 random
+ * ones and a check letter, OEPL2_Protocol spec/02), shown as xxxx-xxxx-xxxx-xxxx.
+ *****************************************************************************/
+void oepl_display_set_pairing_code(const char code[16]);
 
 /**************************************************************************//**
  * Add/remove an overlay

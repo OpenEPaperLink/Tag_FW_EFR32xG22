@@ -11,7 +11,8 @@ source:
 - {path: boilerplate/app_init.c}
 - {path: boilerplate/app_process.c}
 - {path: common/md5.c}
-- {path: oepl_app.c}
+# OEPL2: oepl_app.c and oepl_radio.c (the OEPL1 application and radio) are
+# replaced by oepl2/oepl2_app.c; their files stay in the repository.
 - {path: oepl_display.c}
 - {path: drivers/oepl_display_driver_memlcd.c}
 - {path: drivers/oepl_display_driver_IL91874.c}
@@ -33,7 +34,6 @@ source:
 - {path: oepl_hw_abstraction.c}
 - {path: oepl_led.c}
 - {path: oepl_nvm.c}
-- {path: oepl_radio.c}
 - {path: oepl_compression.cpp}
 - {path: oepl_flash_driver.c}
 - {path: oepl_drawing.cpp}
@@ -54,6 +54,7 @@ source:
 - {path: 'oepl2/oepl2_store.c'}
 - {path: 'oepl2/oepl2_net.c'}
 - {path: 'oepl2/oepl2_ident.c'}
+- {path: 'oepl2/oepl2_app.c'}
 include:
 - path: 'boilerplate'
   file_list:

@@ -75,6 +75,7 @@ static void add_rendered_content_ap_found(void);
 static void add_rendered_content_ap_not_found(void);
 static void add_rendered_content_deepsleep(void);
 static void add_rendered_content_fwu(void);
+static void add_rendered_content_pairing(void);
 
 // -----------------------------------------------------------------------------
 //                                Global Variables
@@ -87,6 +88,8 @@ static display_state_t current_state;
 static uint32_t requested_overlay_flags;
 static size_t xres, yres, num_colors;
 static bool is_drawing = false;
+// OEPL2: the code INFOSCREEN_PAIRING shows, "xxxx-xxxx-xxxx-xxxx"
+static char pairing_code[20];
 
 // Todo: Log the next to-be-displayed content when async display is implemented
 
@@ -269,6 +272,10 @@ void oepl_display_show_infoscreen(oepl_display_infoscreen_t screen)
     case INFOSCREEN_WAKEUP_RFWAKE:
       imgtype = CUSTOM_IMAGE_RF_WAKE;
       break;
+    case INFOSCREEN_PAIRING:
+      // No stored image can stand in for the pairing code
+      imgtype = 0xFF;
+      break;
   }
 
   size_t override_imgidx, img_size;
@@ -302,6 +309,9 @@ void oepl_display_show_infoscreen(oepl_display_infoscreen_t screen)
     case INFOSCREEN_FWU:
       add_rendered_content_fwu();
       break;
+    case INFOSCREEN_PAIRING:
+      add_rendered_content_pairing();
+      break;
     case INFOSCREEN_WAKEUP_BUTTON1:
       // Fallthrough
     case INFOSCREEN_WAKEUP_BUTTON2:
@@ -322,6 +332,11 @@ void oepl_display_show_infoscreen(oepl_display_infoscreen_t screen)
   current_state.overlay_flags = requested_overlay_flags;
   current_state.is_infoscreen = true;
   current_state.infoscreen = screen;
+}
+
+void oepl_display_set_pairing_code(const char code[16])
+{
+  snprintf(pairing_code, sizeof(pairing_code), "%.4s-%.4s-%.4s-%.4s", code, code + 4, code + 8, code + 12);
 }
 
 void oepl_display_set_overlay(oepl_display_overlay_t overlay, bool show)
@@ -837,5 +852,42 @@ static void add_rendered_content_fwu(void)
 {
   C_epdSetFont(&FreeSansBold24pt7b);
   C_epdPrintf((xres / 2) - 12, (yres / 2) - 12, COLOR_BLACK, ROTATE_0, "FWU");
+}
+
+/**************************************************************************//**
+ * OEPL2: the pairing screen (OEPL2_Protocol spec/04 "1. Unpaired": the pairing
+ * code and the tag's MAC). The user types the code into the coordinator.
+ * The code is made of lowercase letters (no l and o), so the bold fonts read
+ * well; it goes on one line where it fits, else on two.
+ *****************************************************************************/
+static void add_rendered_content_pairing(void)
+{
+  uint8_t mac[8];
+  oepl_radio_get_mac(mac);
+  if(xres >= 380 && yres >= 160) {
+    // 2.9" 384x168 and larger
+    C_epdSetFont(&FreeSansBold18pt7b);
+    C_epdPrintf(5, 4, COLOR_BLACK, ROTATE_0, "OpenEPaperLink");
+    C_epdSetFont(&FreeSans9pt7b);
+    C_epdPrintf(7, 42, COLOR_BLACK, ROTATE_0, "Pairing code:");
+    C_epdSetFont(&FreeSansBold18pt7b);
+    C_epdPrintf(5, 64, num_colors >= 3 ? COLOR_RED : COLOR_BLACK, ROTATE_0, "%s", pairing_code);
+  } else if(xres >= 180) {
+    // narrower: the code on two lines
+    C_epdSetFont(&FreeSans9pt7b);
+    C_epdPrintf(5, 2, COLOR_BLACK, ROTATE_0, "OpenEPaperLink pairing code:");
+    C_epdSetFont(&FreeSansBold18pt7b);
+    C_epdPrintf(5, 24, num_colors >= 3 ? COLOR_RED : COLOR_BLACK, ROTATE_0, "%.9s", pairing_code);
+    C_epdPrintf(5, 54, num_colors >= 3 ? COLOR_RED : COLOR_BLACK, ROTATE_0, "%s", &pairing_code[10]);
+  } else {
+    // the smallest panels: everything in the small font
+    C_epdSetFont(&FreeSans9pt7b);
+    C_epdPrintf(2, 2, COLOR_BLACK, ROTATE_0, "Pairing code:");
+    C_epdPrintf(2, 22, COLOR_BLACK, ROTATE_0, "%.9s", pairing_code);
+    C_epdPrintf(2, 40, COLOR_BLACK, ROTATE_0, "%s", &pairing_code[10]);
+  }
+  C_epdSetFont(&FreeSans9pt7b);
+  C_epdPrintf(5, yres - 20, COLOR_BLACK, ROTATE_0, "%02X:%02X:%02X:%02X:%02X:%02X:%02X:%02X",
+              mac[0], mac[1], mac[2], mac[3], mac[4], mac[5], mac[6], mac[7]);
 }
 #endif
