@@ -513,20 +513,15 @@ void drawItem::getXLine(uint8_t *line, uint16_t y, uint8_t c) {
         case DRAW_MASK:
             if (c != color) return;
             if ((y >= ypos) && (y < height + ypos)) {  // was y > ypos, not >=
-                // y = height-y;
-                if (mirrorV) {
-                    if (mirrorH) {
-                        reverseBytes(&buffer[((height - (y - ypos)) * widthBytes)], widthBytes);
-                        // reverseBytes(&buffer[((y - ypos) * widthBytes)], widthBytes);
-                    } else {
-                        reverseBytes(&buffer[((y - ypos) * widthBytes)], widthBytes);
-                    }
+                // the item's row: the last one first when mirrored (height - 1: row "height" is past the bitmap)
+                uint8_t *row = &buffer[(mirrorH ? height - 1 - (y - ypos) : y - ypos) * widthBytes];
+                static uint8_t mirrored[256];  // widthBytes is a uint8_t; reversed here, not in the bitmap itself
+                if (mirrorV) {                 // (a driver may render a line twice: dualucbwry, partial redraws)
+                    memcpy(mirrored, row, widthBytes);
+                    reverseBytes(mirrored, widthBytes);
+                    row = mirrored;
                 }
-                if (mirrorH) {
-                    copyWithByteShift(line, &buffer[((height - (y - ypos)) * widthBytes)], drawnWidthBytes, xpos / 8);
-                } else {
-                    copyWithByteShift(line, &buffer[((y - ypos) * widthBytes)], drawnWidthBytes, xpos / 8);
-                }
+                copyWithByteShift(line, row, drawnWidthBytes, xpos / 8);
             }
             break;
         case DRAW_COMPRESSED:
@@ -546,8 +541,8 @@ void drawItem::getXLine(uint8_t *line, uint16_t y, uint8_t c) {
                     // Read the requested line of B/W from the first frame
                     // Read the requested line of R/Y from the second frame
                     if (mirrorH) {
-                        decomp[0]->getBlock(offset + (height - (y - ypos)) * widthBytes, dbuffer_b, widthBytes);
-                        decomp[1]->getBlock(offset_r + (height - (y - ypos)) * widthBytes, dbuffer_r, widthBytes);
+                        decomp[0]->getBlock(offset + (height - 1 - (y - ypos)) * widthBytes, dbuffer_b, widthBytes);
+                        decomp[1]->getBlock(offset_r + (height - 1 - (y - ypos)) * widthBytes, dbuffer_r, widthBytes);
                     } else {
                         decomp[0]->getBlock(offset + (y - ypos) * widthBytes, dbuffer_b, widthBytes);
                         decomp[1]->getBlock(offset_r + (y - ypos) * widthBytes, dbuffer_r, widthBytes);
@@ -590,7 +585,7 @@ void drawItem::getXLine(uint8_t *line, uint16_t y, uint8_t c) {
                     uint8_t *dbuffer_b = (uint8_t *)malloc(widthBytes);
 
                     if (mirrorH) {
-                        decomp[0]->getBlock(offset + (height - (y - ypos)) * widthBytes, dbuffer_b, widthBytes);
+                        decomp[0]->getBlock(offset + (height - 1 - (y - ypos)) * widthBytes, dbuffer_b, widthBytes);
                     } else {
                         decomp[0]->getBlock(offset + (y - ypos) * widthBytes, dbuffer_b, widthBytes);
                     }
@@ -662,46 +657,40 @@ void drawItem::getXLine(uint8_t *line, uint16_t y, uint8_t c) {
     }
 }
 
+// One column of a RAM bitmap into a line of the display (items drawn across the display's lines): a pointer walks
+// down the column and a mask along the line, instead of an address and a bit computed for every pixel. Clipped to
+// the line (lineLen pixels): an item that sticks out past an edge doesn't write outside it.
+static void columnToLine(const uint8_t *buffer, uint16_t width, uint16_t height, uint16_t widthBytes, uint16_t x,
+                         int16_t ypos, bool mirrorH, bool mirrorV, bool clear, uint8_t *line, int32_t lineLen) {
+    uint16_t col = mirrorV ? width - 1 - x : x;
+    int32_t first = ypos < 0 ? -ypos : 0, last = height;
+    if (ypos + last > lineLen) last = lineLen - ypos;
+    if (last <= first) return;
+    const uint8_t bit = 0x80 >> (col & 7);
+    const int32_t step = mirrorH ? widthBytes : -(int32_t)widthBytes;
+    const uint8_t *p = buffer + (col >> 3) + (mirrorH ? 0 : (uint32_t)(height - 1) * widthBytes) + first * step;
+    int32_t pos = ypos + first;
+    uint8_t *o = line + (pos >> 3), om = 0x80 >> (pos & 7);
+    for (int32_t n = last - first; n; n--, p += step) {
+        if (*p & bit) {
+            if (clear)
+                *o &= ~om;
+            else
+                *o |= om;
+        }
+        if (!(om >>= 1)) om = 0x80, o++;
+    }
+}
+
 void drawItem::getYLine(uint8_t *line, uint16_t x, uint8_t c) {
     switch (type) {
         case DRAW_FONT:
         case DRAW_BUFFERED_1BPP:
-            if (c != color) return;
-            if ((x >= xpos) && (x < width + xpos)) {
-                x -= xpos;
-                for (uint16_t curY = 0; curY < height; curY++) {
-                    uint16_t curYMirrored = curY;
-                    if (!mirrorH) curYMirrored = height - 1 - curY;
-                    if (mirrorV) {
-                        if (buffer[((width - x) / 8) + (curYMirrored * widthBytes)] & (1 << (7 - ((width - x) % 8)))) {
-                            line[(curY + ypos) / 8] |= (1 << (7 - ((curY + ypos) % 8)));
-                        }
-                    } else {
-                        if (buffer[(x / 8) + (curYMirrored * widthBytes)] & (1 << (7 - (x % 8)))) {
-                            line[(curY + ypos) / 8] |= (1 << (7 - ((curY + ypos) % 8)));
-                        }
-                    }
-                }
-            }
-            break;
         case DRAW_MASK:
             if (c != color) return;
-            if ((x >= xpos) && (x < width + xpos)) {
-                x -= xpos;
-                for (uint16_t curY = 0; curY < height; curY++) {
-                    uint16_t curYMirrored = curY;
-                    if (!mirrorH) curYMirrored = height - 1 - curY;
-                    if (mirrorV) {
-                        if (buffer[((width - x) / 8) + (curYMirrored * widthBytes)] & (1 << (7 - ((width - x) % 8)))) {
-                            line[(curY + ypos) / 8] &= ~(1 << (7 - ((curY + ypos) % 8)));
-                        }
-                    } else {
-                        if (buffer[(x / 8) + (curYMirrored * widthBytes)] & (1 << (7 - (x % 8)))) {
-                            line[(curY + ypos) / 8] &= ~(1 << (7 - ((curY + ypos) % 8)));
-                        }
-                    }
-                }
-            }
+            if ((x >= xpos) && (x < width + xpos))
+                columnToLine(buffer, width, height, widthBytes, x - xpos, ypos, mirrorH, mirrorV, type == DRAW_MASK, line,
+                             effectiveXRes);
             break;
         case DRAW_COMPRESSED:
             // this is incredibly slow, and very naive. Just don't. Maybe if you want to test if everything works. It'll decompress about 50% of the file *PER PIXEL*. Good for load testing
@@ -709,13 +698,15 @@ void drawItem::getYLine(uint8_t *line, uint16_t x, uint8_t c) {
             if ((x >= xpos) && (x < width + xpos)) {
                 uint32_t offset = this->imageHeaderOffset;
                 offset += c * height * widthBytes;
-                decompress *decomp = (decompress *)this->buffer;
+                // plane 0 or 1 as stored; pixels with both bits set are in both, there is no separate third layer here
+                if (c > 1) return;
+                decompress *decomp = ((decompress **)this->buffer)[0];
                 x -= xpos;
                 for (uint16_t curY = 0; curY < height; curY++) {
                     uint16_t curYMirrored = curY;
                     if (!mirrorH) curYMirrored = height - 1 - curY;
                     if (mirrorV) {
-                        if (decomp->readByte(offset + ((width - x) / 8) + (curYMirrored * widthBytes)) & (1 << (7 - ((width - x) % 8)))) {
+                        if (decomp->readByte(offset + ((width - 1 - x) / 8) + (curYMirrored * widthBytes)) & (1 << (7 - ((width - 1 - x) % 8)))) {
                             line[(curY + ypos) / 8] |= (1 << (7 - ((curY + ypos) % 8)));
                         }
                     } else {
@@ -755,6 +746,10 @@ bool drawItem::addToList() {
             return true;
         };
     }
+    // The list is full. Every caller lets go of the item here: free it (and its buffer), else it leaks until
+    // a restart (a screen with too many items left the tag without memory for an image transfer)
+    printf("draw: list full, item dropped\n");
+    delete this;
     return false;
 }
 
@@ -762,8 +757,9 @@ void drawItem::checkBounds() {
     drawnWidthBytes = widthBytes;
 
     // if(!direction){ // draw X lines
-    uint8_t availBytesWidth = effectiveXRes / 8;
-    availBytesWidth -= (xpos / 8);
+    // (an int: past the line's end the uint8_t wrapped, and the whole row was copied past the line buffer)
+    int availBytesWidth = (int)(effectiveXRes / 8) - xpos / 8;
+    if (xpos < 0 || availBytesWidth < 0) availBytesWidth = 0;
     if (widthBytes < availBytesWidth) availBytesWidth = widthBytes;
     drawnWidthBytes = availBytesWidth;
 }
@@ -773,6 +769,7 @@ drawItem::~drawItem() {
         switch (this->type) {
             case drawItem::drawType::DRAW_COMPRESSED: {
                 decompress **dec = (decompress **)this->buffer;
+                if (!dec) break;  // the stream didn't open: deleted before it had any
                 if (dec[0]) delete dec[0];
                 if (dec[1]) delete dec[1];
                 free(dec);
