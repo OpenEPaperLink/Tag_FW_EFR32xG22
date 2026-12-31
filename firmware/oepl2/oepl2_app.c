@@ -19,7 +19,7 @@
  * firmware did, nothing more; spec/07 "Features are advertised, never
  * inferred", so the coordinator never sends these): REDRAW, MEASURE,
  * STORAGE, DIAG, NAME, LABEL, SETUP, SEGMENTS, BOOT_UPDATE, RF_WAKE, NFC
- * content, refresh modes. Firmware updates come in a later commit.
+ * content, refresh modes.
  *****************************************************************************/
 #include <stdio.h>
 #include <string.h>
@@ -41,6 +41,7 @@
 #include "oepl2_crypto.h"
 #include "oepl2_ident.h"
 #include "oepl2_image.h"
+#include "oepl2_ota.h"
 #include "oepl2_net.h"
 #include "oepl2_store.h"
 
@@ -122,6 +123,10 @@ static struct {
   uint32_t image_sent;  // what CHECKIN TLV 12 told the AP last
   uint32_t render_done; // just drawn: TLV 06 once; 0xFFFFFFFF: nothing to report
   bool redraw_after_boot; // the boot screen covered the image: draw it again
+
+  // Firmware update (spec/10): 1 = staged and checked, report flag 10 first;
+  // 2 = reported, apply after the next answered check-in
+  uint8_t ota_pending;
 } S;
 
 static oepl2_keyrec_t key;
@@ -509,6 +514,43 @@ static void image_draw(void)
 }
 
 /**************************************************************************//**
+ * Firmware (IMAGE type F1, spec/10): refused on a low battery (an update that
+ * loses power halfway may leave the tag for a programmer), fetched into the
+ * bootloader's slot, checked (oepl2_ota_check()). Accepted: the next check-in
+ * says so (flag 10) and acknowledges the command, then the tag applies it.
+ * Same build and version: acknowledged only. Anything else: flag 20.
+ *****************************************************************************/
+static void do_firmware(const oepl2_image_req_t* r, uint16_t seq)
+{
+  if(S.low_batt) {
+    DPRINTF("OEPL2 ota: refused, the battery is low\n");
+    S.ack_seq = seq;
+    S.flags |= OEPL2_CI_OTA_REJECT;
+    S.soon = 1;
+    return;
+  }
+  oepl2_net_radio_on(S.channel);
+  bool ok = oepl2_ota_fetch(r, S.ap, S.ka);
+  oepl2_net_radio_off();
+  if(!ok) {
+    S.flags |= OEPL2_CI_XFER_FAIL;
+    S.soon = 10;
+    return;
+  }
+  S.ack_seq = seq;
+  oepl2_ota_result_t c = oepl2_ota_check((r->flags & OEPL2_IMG_FORCE) != 0);
+  DPRINTF("OEPL2 ota: check %d\n", c);
+  if(c == OEPL2_OTA_OK) {
+    S.flags |= OEPL2_CI_OTA_APPLY;
+    S.ota_pending = 1;
+  } else if(c != OEPL2_OTA_SAME) {
+    S.flags |= OEPL2_CI_OTA_REJECT;
+    oepl_fwu_erase();
+  }
+  S.interval_now = true;  // report it at once
+}
+
+/**************************************************************************//**
  * IMAGE (spec/06 command 1, spec/08): `id(4) size(4) type flags [options]`.
  * Raw 1bpp (0x20) and 2bpp (0x21) pictures are what this firmware takes
  * (identify TLV 06); they are fetched into a free slot, marked valid, drawn
@@ -529,6 +571,11 @@ static void do_image(const uint8_t* body, uint8_t n)
   r.flags = body[20];
   DPRINTF("OEPL2 cmd: image %lu, type %02x, %lu bytes, flags %02x\n", (unsigned long)r.id, r.type,
           (unsigned long)r.size, r.flags);
+
+  if(r.type == OEPL2_DT_FW) {
+    do_firmware(&r, seq);
+    return;
+  }
 
   if(r.id && r.id == S.image_id) {
     S.ack_seq = seq;
@@ -869,6 +916,19 @@ static uint32_t run_step(void)
 
   if(checkin()) {
     S.misses = 0;
+    // A checked update: the check-in that just went out told the AP (flag 10
+    // and the acknowledgement); apply it after that (spec/10 step 4)
+    if(S.ota_pending == 2) {
+      DPRINTF("OEPL2 ota: applying\n");
+      oepl_display_show_infoscreen(INFOSCREEN_FWU);
+      oepl2_ota_apply();
+      S.ota_pending = 0;  // returns only when it failed
+      S.flags |= OEPL2_CI_OTA_REJECT;
+      oepl_fwu_erase();
+    }
+    if(S.ota_pending == 1) {
+      S.ota_pending = 2;  // the next check-in reports it first
+    }
     found_ap();
     if(S.interval_now) {
       S.interval_now = false;
@@ -907,6 +967,13 @@ void oepl_app_init(void)
 
   oepl_hw_init();  // Steven's hardware set-up: debug output, NVM, display, ...
   oepl2_net_init();
+
+  // After a firmware update: tell Steven's FWU bookkeeping it is done (as his
+  // OEPL1 app did); the check-ins report the new version (TLV 13)
+  if(oepl_fwu_is_upgraded()) {
+    DPRINTF("OEPL2: firmware updated\n");
+    oepl_fwu_confirm_upgrade();
+  }
 
   memset(&S, 0, sizeof(S));
   S.render_done = 0xFFFFFFFF;

@@ -13,6 +13,7 @@
 
 #include "oepl2_defs.h"
 #include "oepl2_net.h"
+#include "oepl2_ota.h"
 #include "oepl_efr32_hwtypes.h"
 #include "oepl_hw_abstraction.h"
 #include "oepl-definitions.h"
@@ -168,6 +169,15 @@ static void build(void)
   if(buttons) {
     oepl2_wr16(b, buttons);
     tlv(OEPL2_ID_BUTTONS, 2, b);
+  }
+
+  // 18: FW_MAX, the largest firmware file we take: the bootloader's storage
+  // slot (236 KB on the Solum tags). The coordinator needs it for a chip it
+  // has no table entry for (spec/07, spec/10).
+  uint32_t fw_max = oepl2_ota_slot_size();
+  if(fw_max) {
+    oepl2_wr32(b, fw_max);
+    tlv(OEPL2_ID_FW_MAX, 4, b);
   }
 }
 
