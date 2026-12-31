@@ -112,6 +112,10 @@ include:
 - path: 'fonts'
   file_list:
     - {path: fonts.h}
+# OEPL2: the protocol's generated definitions (OEPL2_Protocol/definitions/c), and the OEPL2 tag code
+- path: 'oepl2'
+  file_list:
+    - {path: oepl2_defs.h}
 sdk: {id: gecko_sdk, version: 4.4.1}
 toolchain_settings:
 - {value: debug, option: optimize}
