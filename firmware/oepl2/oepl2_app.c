@@ -19,7 +19,7 @@
  * firmware did, nothing more; spec/07 "Features are advertised, never
  * inferred", so the coordinator never sends these): REDRAW, MEASURE,
  * STORAGE, DIAG, NAME, LABEL, SETUP, SEGMENTS, BOOT_UPDATE, RF_WAKE, NFC
- * content, refresh modes. Images and firmware updates come in later commits.
+ * content, refresh modes. Firmware updates come in a later commit.
  *****************************************************************************/
 #include <stdio.h>
 #include <string.h>
@@ -35,10 +35,12 @@
 #include "oepl_hw_abstraction.h"
 #include "oepl_nvm.h"
 #include "oepl_radio.h"
+#include "oepl-definitions.h"
 
 #include "oepl2_defs.h"
 #include "oepl2_crypto.h"
 #include "oepl2_ident.h"
+#include "oepl2_image.h"
 #include "oepl2_net.h"
 #include "oepl2_store.h"
 
@@ -99,6 +101,7 @@ static struct {
 
   uint16_t interval;    // check-in interval (s); 0: check in again at once
   uint16_t soon;        // a one-time shorter interval (s), 0: none
+  bool interval_now;    // check in again at once (after an image: report it)
   uint32_t last_contact, unpaired_since, scan_at, batt_at;  // uptime, seconds
 
   // What the next CHECKIN reports (spec/05)
@@ -112,9 +115,18 @@ static struct {
   uint16_t battery;     // mV
   int8_t temp;          // degrees C
   bool low_batt;
+
+  // Images (spec/08): the newest valid OEPL2 image in Steven's image slots is
+  // the one on the screen, so no record of its own is needed.
+  uint32_t image_id;    // on the screen; 0: none
+  uint32_t image_sent;  // what CHECKIN TLV 12 told the AP last
+  uint32_t render_done; // just drawn: TLV 06 once; 0xFFFFFFFF: nothing to report
+  bool redraw_after_boot; // the boot screen covered the image: draw it again
 } S;
 
 static oepl2_keyrec_t key;
+
+static void image_forget_all(void);  // (Images, below)
 
 // Set by the button interrupt (Steven's GPIO callback), read by the sleep
 static volatile uint32_t wake_events;
@@ -349,6 +361,9 @@ static uint32_t pair_step(void)
 
   if(r == 2) {
     DPRINTF("OEPL2 join: PAIRED, channel %d, interval %d s\n", key.channel, key.interval);
+    // Images stored before this pairing are not this network's (image ids
+    // are only unique per network): the newest valid slot must be ours.
+    image_forget_all();
     start_run();
     S.flags |= OEPL2_CI_PAIRED;
     // spec/04 step 4: the screen comes after the first check-in has been
@@ -432,6 +447,139 @@ static bool scan(void)
 }
 
 // -----------------------------------------------------------------------------
+//                                   Images
+// -----------------------------------------------------------------------------
+// Images go into Steven's image slots (oepl_nvm.c, 16 KB each in the external
+// flash), with his metadata record. OEPL2 has no MD5: the record's 64-bit
+// "md5" field, which the display code only compares, holds the OEPL2 image
+// id. The newest valid slot of type CUSTOM_IMAGE_NOCUSTOM is the image on
+// the screen.
+
+// Raw 1bpp (black/white panels, identify TLV 06 bit 0). spec/08's data type
+// table and oepl2_defs.h list only 0x21; 0x20 is what the nRF52811 tag
+// (DT_RAW1) and OEPL1 (DATATYPE_IMG_RAW_1BPP) use for it.
+#define OEPL2_DT_RAW_1BPP 0x20
+
+static size_t image_slot;  // the slot being filled by image_sink()
+
+static bool image_sink(size_t offset, const uint8_t* data, size_t len)
+{
+  return oepl_nvm_write_image_bytes(image_slot, offset, data, len) == NVM_SUCCESS;
+}
+
+// The image on the screen after a reboot: the newest valid OEPL2 image
+static void image_find(void)
+{
+  size_t idx, seq;
+  oepl_stored_image_hdr_t meta;
+  S.image_id = 0;
+  if(oepl_nvm_get_image_by_type(CUSTOM_IMAGE_NOCUSTOM, &idx, &seq) == NVM_SUCCESS
+     && oepl_nvm_read_image_metadata(idx, &meta) == NVM_SUCCESS && meta.is_valid) {
+    S.image_id = (uint32_t)meta.md5;
+  }
+}
+
+// Erase every stored image (as Steven's CMD_ERASE_EEPROM_IMAGES): an unpaired
+// tag keeps none, so an image from before (another network, or the OEPL1
+// firmware) is never taken for an OEPL2 image id.
+static void image_forget_all(void)
+{
+  size_t num, size;
+  if(oepl_nvm_get_num_img_slots(&num, &size) == NVM_SUCCESS) {
+    for(size_t i = 0; i < num; i++) {
+      oepl_stored_image_hdr_t meta;
+      if(oepl_nvm_read_image_metadata(i, &meta) == NVM_SUCCESS) {
+        oepl_nvm_erase_image(i);
+      }
+    }
+  }
+  S.image_id = 0;
+}
+
+// Draw the stored image (with the no-signal icon if it applies)
+static void image_draw(void)
+{
+  size_t idx, seq;
+  if(oepl_nvm_get_image_by_type(CUSTOM_IMAGE_NOCUSTOM, &idx, &seq) == NVM_SUCCESS) {
+    oepl_display_set_overlay(ICON_NOT_CONNECTED, S.no_signal);
+    oepl_display_show_image(idx);
+    S.show_paired = false;
+    S.redraw_after_boot = false;
+  }
+}
+
+/**************************************************************************//**
+ * IMAGE (spec/06 command 1, spec/08): `id(4) size(4) type flags [options]`.
+ * Raw 1bpp (0x20) and 2bpp (0x21) pictures are what this firmware takes
+ * (identify TLV 06); they are fetched into a free slot, marked valid, drawn
+ * (unless flag 02), and the older images are dropped. An image already on
+ * the screen is only acknowledged (the confirming check-in was lost).
+ * After the image the tag checks in at once with TLV 06 and 12.
+ *****************************************************************************/
+static void do_image(const uint8_t* body, uint8_t n)
+{
+  uint16_t seq = oepl2_rd16(&body[6]);
+  oepl2_image_req_t r;
+  if(n < 21) {
+    return;
+  }
+  r.id = oepl2_rd32(&body[11]);
+  r.size = oepl2_rd32(&body[15]);
+  r.type = body[19];
+  r.flags = body[20];
+  DPRINTF("OEPL2 cmd: image %lu, type %02x, %lu bytes, flags %02x\n", (unsigned long)r.id, r.type,
+          (unsigned long)r.size, r.flags);
+
+  if(r.id && r.id == S.image_id) {
+    S.ack_seq = seq;
+    return;
+  }
+  size_t slots, slot_size;
+  oepl_nvm_get_num_img_slots(&slots, &slot_size);
+  if((r.type != OEPL2_DT_RAW_1BPP && r.type != OEPL2_DT_RAW_2BPP) || !r.size || r.size > slot_size || !r.id) {
+    DPRINTF("OEPL2 img: type/size not supported\n");
+    S.flags |= OEPL2_CI_XFER_FAIL;
+    S.soon = 10;
+    return;
+  }
+
+  // A slot, as Steven's app finds one (it erases the slot it hands out)
+  if(oepl_nvm_get_free_image_slot(&image_slot, CUSTOM_IMAGE_NOCUSTOM) != NVM_SUCCESS) {
+    S.flags |= OEPL2_CI_XFER_FAIL;
+    S.soon = 10;
+    return;
+  }
+  oepl_stored_image_hdr_t meta;
+  memset(&meta, 0, sizeof(meta));
+  meta.md5 = r.id;
+  meta.size = r.size;
+  meta.image_format = r.type;  // OEPL2 0x20/0x21 = OEPL1 DATATYPE_IMG_RAW_1BPP/2BPP: the same buffer
+  meta.image_type = CUSTOM_IMAGE_NOCUSTOM;
+  meta.is_valid = false;
+  oepl_nvm_write_image_metadata(image_slot, &meta);
+
+  oepl2_net_radio_on(S.channel);
+  bool ok = oepl2_image_fetch(&r, S.ap, S.ka, image_sink);
+  oepl2_net_radio_off();
+  if(!ok) {
+    oepl_nvm_erase_image(image_slot);
+    S.flags |= OEPL2_CI_XFER_FAIL;  // spec/08: the coordinator offers it again
+    S.soon = 10;                    // not at once: the same command would come straight back
+    return;
+  }
+  meta.is_valid = true;
+  oepl_nvm_write_image_metadata(image_slot, &meta);
+  oepl_nvm_erase_image_cache(CUSTOM_IMAGE_NOCUSTOM);  // only the newest stays
+  S.image_id = r.id;
+  S.ack_seq = seq;
+  if(!(r.flags & OEPL2_IMG_NO_DRAW)) {
+    image_draw();
+    S.render_done = r.id;
+  }
+  S.interval_now = true;
+}
+
+// -----------------------------------------------------------------------------
 //                                 Checking in
 // -----------------------------------------------------------------------------
 static uint8_t* tlv(uint8_t* p, uint8_t type, uint8_t len, const void* v)
@@ -471,6 +619,10 @@ static uint8_t build_body(uint8_t* b, bool* with_rssi)
     t[2] = S.button;
     p = tlv(p, OEPL2_CI_TLV_WAKE, S.wake == WAKE_GPIO ? 3 : 2, t);
   }
+  // 06: the image just drawn, once
+  if(S.render_done != 0xFFFFFFFF) {
+    p = tlv(p, OEPL2_CI_TLV_RENDER_DONE, 4, &S.render_done);
+  }
   // 10: battery and temperature, after each measurement
   if(S.pend & P_BATT) {
     oepl2_wr16(t, S.battery);
@@ -484,6 +636,10 @@ static uint8_t build_body(uint8_t* b, bool* with_rssi)
     t[0] = (uint8_t)S.rssi;
     t[1] = S.lqi;
     p = tlv(p, OEPL2_CI_TLV_SIGNAL, 2, t);
+  }
+  // 12: the image stored (= on the screen): after boot and when it changes
+  if(!S.sent_valid || S.image_id != S.image_sent) {
+    p = tlv(p, OEPL2_CI_TLV_IMAGE, 4, &S.image_id);
   }
   // 13: firmware version, after boot
   if(S.pend & P_FW) {
@@ -511,6 +667,10 @@ static void command(const uint8_t* body, uint8_t n)
   uint8_t cmd = body[10];
   const uint8_t* a = &body[11];
 
+  if(cmd == OEPL2_CMD_IMAGE) {
+    do_image(body, n);  // idempotent: no cmdSeq check (spec/06 "Once only")
+    return;
+  }
   if(!cmd || (seq && seq == S.ack_seq)) {
     return;  // nothing, or carried out already
   }
@@ -603,6 +763,8 @@ static bool checkin(void)
     S.interval_sent = S.interval;
     S.ack_sent = S.ack_seq;
     S.pend = 0;
+    S.image_sent = S.image_id;
+    S.render_done = 0xFFFFFFFF;
     S.sent_valid = true;
     S.flags = 0;
     DPRINTF("OEPL2 ci: %s, attempt %d, %d dBm, lqi %d\n", got == 2 ? "ack" : "reply", attempt + 1, f.rssi, f.lqi);
@@ -708,12 +870,15 @@ static uint32_t run_step(void)
   if(checkin()) {
     S.misses = 0;
     found_ap();
-    if(S.interval) {
-      show_paired();  // (0: there is something to report first)
+    if(S.interval_now) {
+      S.interval_now = false;
+      return 0;  // report the image at once (spec/08 "After the transfer")
     }
-    if(!S.interval) {
-      return 0;
+    if(S.redraw_after_boot && S.image_id) {
+      image_draw();  // spec/04: the boot screen doesn't stay; the image comes back
     }
+    show_paired();
+
   } else if(++S.misses >= 3) {
     // spec/04 "4. Fail-over": 3 failed rounds lead to a scan
     S.have_ap = false;
@@ -744,6 +909,7 @@ void oepl_app_init(void)
   oepl2_net_init();
 
   memset(&S, 0, sizeof(S));
+  S.render_done = 0xFFFFFFFF;
   S.wake = WAKE_BOOT;
   S.flags = OEPL2_CI_BOOT;
   S.pend = P_ALL;
@@ -778,9 +944,15 @@ void oepl_app_init(void)
     if(oepl_nvm_setting_get(OEPL_ENABLE_FASTBOOT, &fastboot, sizeof(fastboot)) != NVM_SUCCESS || !fastboot) {
       oepl_display_show_infoscreen(INFOSCREEN_BOOT);
     }
-    S.show_paired = true;
+    // After the first answered check-in: the stored image again, or "paired"
+    image_find();
+    S.redraw_after_boot = S.image_id != 0;
+    S.show_paired = S.image_id == 0;
     return;
   }
+
+  // Unpaired: no stored image is ours
+  image_forget_all();
 
   // Unpaired: show the pairing code (spec/04 "1. Unpaired"). The code is kept
   // until it is used, so a reboot shows the same one.
