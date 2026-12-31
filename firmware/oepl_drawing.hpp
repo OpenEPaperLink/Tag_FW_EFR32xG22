@@ -36,10 +36,10 @@ class drawItem {
         DRAW_COMPRESSED,
         DRAW_OEPLFS_1BPP,
         DRAW_OEPLFS_2BPP
-    } type;
+    } type = DRAW_FONT;  // (a delete before the type is set frees nothing but the buffer, nullptr)
 
-    int16_t xpos;
-    int16_t ypos;
+    int16_t xpos = 0;
+    int16_t ypos = 0;
 
     enum rotation rotate = ROTATE_0;
 
