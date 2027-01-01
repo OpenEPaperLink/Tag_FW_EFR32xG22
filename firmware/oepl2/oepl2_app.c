@@ -42,6 +42,7 @@
 #include "oepl2_ident.h"
 #include "oepl2_image.h"
 #include "oepl2_ota.h"
+#include "oepl2_led.h"
 #include "oepl2_net.h"
 #include "oepl2_store.h"
 
@@ -195,6 +196,7 @@ static void woken(void)
     S.button = 0;
   }
   DPRINTF("OEPL2: woken (reason %d, button %d)\n", S.wake, S.button);
+  oepl2_led_user();  // a press, or a phone, ends a pattern that asks for it (spec/06)
   S.pend |= P_WAKE;
   S.soon = FOLLOW_UP_S;
   S.no_ap = 0;
@@ -332,6 +334,7 @@ static void start_run(void)
 static void power_save(void)
 {
   DPRINTF("OEPL2: no network for too long, sleeping\n");
+  oepl2_led_stop(OEPL2_LED_SAVING);
   oepl2_net_radio_off();
   oepl_display_show_infoscreen(INFOSCREEN_DEEPSLEEP);
   oepl_hw_enter_deepsleep();
@@ -670,6 +673,13 @@ static uint8_t build_body(uint8_t* b, bool* with_rssi)
   if(S.render_done != 0xFFFFFFFF) {
     p = tlv(p, OEPL2_CI_TLV_RENDER_DONE, 4, &S.render_done);
   }
+  // 0A: the LED pattern's state, when it changed (not after a boot: a boot
+  // means off, spec/05)
+  bool led_changed = oepl2_led_state_changed();
+  if(led_changed) {
+    t[0] = oepl2_led_state();
+    p = tlv(p, OEPL2_CI_TLV_LED, 1, t);
+  }
   // 10: battery and temperature, after each measurement
   if(S.pend & P_BATT) {
     oepl2_wr16(t, S.battery);
@@ -755,6 +765,15 @@ static void command(const uint8_t* body, uint8_t n)
     case OEPL2_CMD_SCAN:
       S.scan_at = up();
       break;
+    case OEPL2_CMD_LED:
+      // time(2) flash*n (spec/06 "LED patterns"); identify TLV 11 offers it
+      // when the tag has an LED. A low battery refuses a pattern.
+      if(S.low_batt) {
+        oepl2_led_stop(OEPL2_LED_SAVING);
+      } else {
+        oepl2_led_command(a, (uint8_t)(n - 11));
+      }
+      break;
     default:
       DPRINTF("OEPL2 cmd: %d not supported, not acknowledged\n", cmd);
       return;
@@ -810,6 +829,7 @@ static bool checkin(void)
     S.interval_sent = S.interval;
     S.ack_sent = S.ack_seq;
     S.pend = 0;
+    oepl2_led_state_sent();
     S.image_sent = S.image_id;
     S.render_done = 0xFFFFFFFF;
     S.sent_valid = true;

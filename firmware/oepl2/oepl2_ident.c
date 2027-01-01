@@ -14,6 +14,7 @@
 #include "oepl2_defs.h"
 #include "oepl2_net.h"
 #include "oepl2_ota.h"
+#include "oepl2_led.h"
 #include "oepl_efr32_hwtypes.h"
 #include "oepl_hw_abstraction.h"
 #include "oepl-definitions.h"
@@ -169,6 +170,19 @@ static void build(void)
   if(buttons) {
     oepl2_wr16(b, buttons);
     tlv(OEPL2_ID_BUTTONS, 2, b);
+  }
+
+  // 11: the LED takes the LED command (spec/06, spec/07): which colours,
+  // the longest flash (ms) and the most flashes per pattern. The colours are
+  // the channels the board config connects.
+  if((caps & CAPABILITY_HAS_LED) && cfg && cfg->led) {
+    uint8_t led[3] = {0, OEPL2_LED_MAX_ON_MS, OEPL2_LED_MAX_FLASHES};
+    led[0] = (uint8_t)((cfg->led->red.port != gpioPortInvalid ? 1 : 0)
+                     | (cfg->led->green.port != gpioPortInvalid ? 2 : 0)
+                     | (cfg->led->blue.port != gpioPortInvalid ? 4 : 0));
+    if(led[0]) {
+      tlv(OEPL2_ID_LED, 3, led);
+    }
   }
 
   // 18: FW_MAX, the largest firmware file we take: the bootloader's storage
