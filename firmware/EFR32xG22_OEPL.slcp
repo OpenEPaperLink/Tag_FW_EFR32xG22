@@ -11,8 +11,9 @@ source:
 - {path: boilerplate/app_init.c}
 - {path: boilerplate/app_process.c}
 - {path: common/md5.c}
-# OEPL2: oepl_app.c and oepl_radio.c (the OEPL1 application and radio) are
-# replaced by oepl2/oepl2_app.c; their files stay in the repository.
+# OEPL2: oepl2/oepl2_app.c replaces the OEPL1 application and radio
+# (oepl_app.c and oepl_radio.c, removed on this branch; they are on main).
+# Their headers stay: the display and hardware code call through them.
 - {path: oepl_display.c}
 - {path: drivers/oepl_display_driver_memlcd.c}
 - {path: drivers/oepl_display_driver_IL91874.c}

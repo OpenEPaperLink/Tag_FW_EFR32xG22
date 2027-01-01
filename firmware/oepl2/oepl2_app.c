@@ -1,7 +1,7 @@
 /******************************************************************************
  * The OEPL2 tag: pairing, scanning for an access point, checking in, and
  * carrying out the AP's commands. This replaces Steven's OEPL1 application
- * (oepl_app.c) and radio state machine (oepl_radio.c) in the build; the
+ * (oepl_app.c) and radio state machine (oepl_radio.c, both still on main); the
  * display, drawing, storage, LED and hardware code are the same.
  *
  * Spec: OEPL2_Protocol spec/04-tag-behaviour.md (the whole life of a tag),
@@ -1091,7 +1091,7 @@ bool oepl_app_is_event_pending(void)
 //          What the rest of the firmware still asks of the radio module
 // -----------------------------------------------------------------------------
 // oepl_display.c and oepl_hw_abstraction.c call these three functions of the
-// OEPL1 radio interface (oepl_radio.h); with oepl_radio.c out of the build,
+// OEPL1 radio interface (oepl_radio.h); with oepl_radio.c gone from this branch,
 // they are answered here, with the same meaning.
 
 // The power manager's wake-up hooks: whether the main loop has to run
