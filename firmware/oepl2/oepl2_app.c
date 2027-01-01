@@ -59,11 +59,27 @@ static const uint8_t channels[4] = {OEPL2_CHANNEL_A, OEPL2_CHANNEL_B, OEPL2_CHAN
 #define MISS_RETRY_S   30               // spec/04 "4. Fail-over": after a missed round, at most 30 s
 #define FOLLOW_UP_S    5                // spec/04 "3. Check in": after a command, and after a button
 #define SCAN_PERIOD_S  (24UL * 3600)    // spec/04 "2. Scan": every 24 hours
+#ifndef BATT_PERIOD_S
 #define BATT_PERIOD_S  (4UL * 3600)     // spec/04 "6. Battery": every 4 hours
+#endif
 #define NOSIG_S        1800UL           // spec/04 "5.": no check-in for 30 minutes: the no-signal icon
 #define PS_UNPAIRED_S  (24UL * 3600)    // spec/04 "5.": unpaired for 24 h: power-save
 #define PS_NOAP_S      (7UL * 24 * 3600) // spec/04 "5.": paired, no AP for a week: power-save
 #define BATT_LOW_MV    2450             // the low-battery flag (as the nRF tag and OEPL1)
+// The low-battery guard (spec/04 "6. Battery"), with the radio on, as the
+// nRF52811 tag (main2.cpp): below LOAD_UPDATE_MV no firmware updates (CHECKIN
+// TLV 08 state 1), below LOAD_EMPTY_MV empty (state 2): one last check-in,
+// then no radio, display or flash until LOAD_REVIVE_MV, measured once a day.
+#ifndef LOAD_UPDATE_MV
+#define LOAD_UPDATE_MV 2200
+#endif
+#ifndef LOAD_EMPTY_MV
+#define LOAD_EMPTY_MV  2000
+#endif
+#define LOAD_REVIVE_MV 2200
+#ifndef EMPTY_SLEEP_MS
+#define EMPTY_SLEEP_MS (24UL * 3600 * 1000)
+#endif
 
 // CHECKIN TLVs still to send (spec/05: "only the TLVs the AP has not had yet")
 enum { P_CAPS = 1, P_WAKE = 2, P_BATT = 4, P_FW = 8, P_ALL = 15 };
@@ -118,6 +134,8 @@ static struct {
   uint16_t battery;     // mV
   int8_t temp;          // degrees C
   bool low_batt;
+  uint16_t loaded;      // mV with the radio on (TLV 08)
+  uint8_t supply;       // OEPL2_POWER_*: what the tag makes of it (TLV 08)
 
   // Images (spec/08): the newest valid OEPL2 image in Steven's image slots is
   // the one on the screen, so no record of its own is needed.
@@ -132,6 +150,10 @@ static struct {
 } S;
 
 static oepl2_keyrec_t key;
+
+// True while the app's own code runs and may sleep: oepl_app_process(), and
+// the battery check at start (see oepl_app_is_event_pending())
+static bool in_process;
 
 static void image_forget_all(void);  // (Images, below)
 
@@ -243,8 +265,21 @@ static void app_sleep(uint32_t ms)
 // -----------------------------------------------------------------------------
 //                                Measurements
 // -----------------------------------------------------------------------------
-// Battery and temperature with Steven's code; reported in CHECKIN TLV 10
-// (spec/04 "6. Battery": at boot and every 4 hours).
+// The supply with the receiver on (a few mA): what a weak battery shows
+// while the tag works, where at rest it may still look fine
+static uint16_t read_loaded(void)
+{
+  uint16_t mv = 0;
+  oepl2_net_radio_on(S.channel ? S.channel : channels[0]);
+  oepl2_sleep_ms(3);
+  oepl_hw_get_voltage(&mv, true);
+  oepl2_net_radio_off();
+  return mv;
+}
+
+// Battery and temperature with Steven's code, and the supply with the radio
+// on; reported in CHECKIN TLVs 10 and 08 (spec/04 "6. Battery": at boot and
+// every 4 hours).
 static void measure(void)
 {
   uint16_t mv = 0;
@@ -254,9 +289,28 @@ static void measure(void)
   S.battery = mv;
   S.temp = t;
   S.low_batt = mv < BATT_LOW_MV;
+  S.loaded = read_loaded();
+  if(S.loaded < LOAD_EMPTY_MV) {  // twice, or it was only a dip
+    oepl2_sleep_ms(500);
+    S.loaded = read_loaded();
+  }
+  S.supply = S.loaded < LOAD_EMPTY_MV ? OEPL2_POWER_EMPTY
+           : S.loaded < LOAD_UPDATE_MV ? OEPL2_POWER_NO_OTA : OEPL2_POWER_NORMAL;
   S.batt_at = up() + BATT_PERIOD_S;
   S.pend |= P_BATT;
-  DPRINTF("OEPL2: battery %u mV, %d C\n", mv, t);
+  DPRINTF("OEPL2: battery %u mV, %u mV with the radio on, %d C\n", mv, S.loaded, t);
+}
+
+// Empty (spec/04 "6. Battery"): no radio, display or flash; once a day a
+// look at the supply, and a restart once it is back. Without this an empty
+// battery makes the tag start over and over.
+static void wait_for_battery(void)
+{
+  printf("OEPL2: the battery is empty: radio, display and flash stay off\n");
+  do {
+    oepl2_sleep_ms(EMPTY_SLEEP_MS);
+  } while(read_loaded() < LOAD_REVIVE_MV);
+  oepl_hw_reboot();
 }
 
 // -----------------------------------------------------------------------------
@@ -545,7 +599,7 @@ static void image_draw(void)
  *****************************************************************************/
 static void do_firmware(const oepl2_image_req_t* r, uint16_t seq)
 {
-  if(S.low_batt) {
+  if(S.low_batt || S.supply != OEPL2_POWER_NORMAL) {
     DPRINTF("OEPL2 ota: refused, the battery is low\n");
     S.ack_seq = seq;
     S.flags |= OEPL2_CI_OTA_REJECT;
@@ -709,11 +763,15 @@ static uint8_t build_body(uint8_t* b, bool* with_rssi)
     t[0] = oepl2_led_state();
     p = tlv(p, OEPL2_CI_TLV_LED, 1, t);
   }
-  // 10: battery and temperature, after each measurement
+  // 10: battery and temperature, and 08: the supply with the radio on and
+  // what the tag makes of it, after each measurement
   if(S.pend & P_BATT) {
     oepl2_wr16(t, S.battery);
     t[2] = (uint8_t)S.temp;
     p = tlv(p, OEPL2_CI_TLV_BATTERY, 3, t);
+    oepl2_wr16(t, S.loaded);
+    t[2] = S.supply;
+    p = tlv(p, OEPL2_CI_TLV_POWER, 3, t);
   }
   // 11: how we hear the AP: after boot, and when it moved by 3 dB or more
   int d = S.rssi - S.rssi_sent;
@@ -1037,6 +1095,17 @@ void oepl_app_init(void)
   oepl2_crypto_selftest();
 #endif
 
+  // The battery first: an empty one writes nothing (the epoch below is a
+  // flash write) and sends nothing. Its waits must sleep: outside
+  // oepl_app_process() the power manager is told not to (in_process), and an
+  // empty tag would spin at full current for a day.
+  in_process = true;
+  measure();
+  if(S.supply == OEPL2_POWER_EMPTY) {
+    wait_for_battery();
+  }
+  in_process = false;
+
   // A new epoch before anything is sent (spec/02 "Stored before use"). This
   // may drop the key (used up, or lost): the key is read after it.
   uint16_t epoch = oepl2_store_next_epoch();
@@ -1047,7 +1116,6 @@ void oepl_app_init(void)
   }
   oepl2_net_ctr = (uint32_t)epoch << 16;
 
-  measure();
   S.unpaired_since = up();
   oepl_hw_init_gpio(gpio_handler);
 
@@ -1082,14 +1150,19 @@ void oepl_app_init(void)
   oepl_display_show_infoscreen(INFOSCREEN_PAIRING);
 }
 
-// True while oepl_app_process() runs (see oepl_app_is_event_pending())
-static bool in_process;
-
 void oepl_app_process(void)
 {
   in_process = true;
   if(due(S.batt_at)) {
     measure();
+    if(S.supply == OEPL2_POWER_EMPTY) {
+      // the last check-in says why the tag goes quiet (TLV 08 state 2)
+      oepl2_led_stop(OEPL2_LED_SAVING);
+      if(S.paired && S.have_ap) {
+        checkin();
+      }
+      wait_for_battery();
+    }
   }
   uint32_t ms = S.paired ? run_step() : pair_step();
   if(ms) {
@@ -1106,9 +1179,10 @@ void oepl_app_process(void)
  * sl_power_manager_sleep() once more after it returns. The power manager asks
  * this function (through app_is_ok_to_sleep() in oepl_hw_abstraction.c)
  * whether that is allowed:
- * - outside oepl_app_process(): no, the next step is due at once (the app's
- *   own sleep already took the time); without this the chip would sleep in
- *   the main loop with nothing left to wake it;
+ * - outside oepl_app_process() and the battery check at start: no, the
+ *   next step is due at once (the app's own sleep already took the time);
+ *   without this the chip would sleep in the main loop with nothing left to
+ *   wake it;
  * - inside it: yes, unless a button was pressed (that ends app_sleep()).
  *****************************************************************************/
 bool oepl_app_is_event_pending(void)
