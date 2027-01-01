@@ -21,6 +21,8 @@
 #include "oepl2_crypto.h"
 #include "oepl2_net.h"
 #include "oepl_hw_abstraction.h"
+#include "oepl_display.h"       // oepl_display_is_drawing()
+#include "oepl_drawing_capi.h"  // C_flushDrawItems()
 
 #define DPRINTF(...) oepl_hw_debugprint(DBG_APP, __VA_ARGS__)
 
@@ -208,6 +210,14 @@ bool oepl2_image_fetch(const oepl2_image_req_t* r, const uint8_t ap[8], const ui
   x.first_ctr = oepl2_net_ctr;
   if(x.auth) {
     oepl2_derive_kmac(ka, x.kmac);
+  }
+  // The display code keeps the last picture's draw items until the next draw
+  // (oepl_display_show_image() flushes them first and builds new ones from
+  // flash). For a zlib picture they hold two decompressors, about 13 KB of
+  // the heap, and then this block buffer wouldn't fit. Nothing is drawing
+  // now (the app only fetches between draws), so they can go.
+  if(!oepl_display_is_drawing()) {
+    C_flushDrawItems();
   }
   x.buf = (uint8_t*)malloc(OEPL2_BLOCK_SIZE);
   if(!x.buf) {

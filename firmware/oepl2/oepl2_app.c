@@ -32,6 +32,7 @@
 
 #include "oepl_app.h"
 #include "oepl_display.h"
+#include "oepl_drawing_capi.h"  // DATATYPE_IMG_ZLIB_NO_HEADER
 #include "oepl_hw_abstraction.h"
 #include "oepl_nvm.h"
 #include "oepl_radio.h"
@@ -550,8 +551,9 @@ static void do_firmware(const oepl2_image_req_t* r, uint16_t seq)
 
 /**************************************************************************//**
  * IMAGE (spec/06 command 1, spec/08): `id(4) size(4) type flags [options]`.
- * Raw 1bpp (0x20) and 2bpp (0x21) pictures are what this firmware takes
- * (identify TLV 06); they are fetched into a free slot, marked valid, drawn
+ * Raw 1bpp (0x20) and 2bpp (0x21) pictures, and zlib (0x30) on two-plane
+ * panels, are what this firmware takes (identify TLV 06); they are fetched
+ * into a free slot, marked valid, drawn
  * (unless flag 02), and the older images are dropped. An image already on
  * the screen is only acknowledged (the confirming check-in was lost).
  * After the image the tag checks in at once with TLV 06 and 12.
@@ -581,7 +583,13 @@ static void do_image(const uint8_t* body, uint8_t n)
   }
   size_t slots, slot_size;
   oepl_nvm_get_num_img_slots(&slots, &slot_size);
-  if((r.type != OEPL2_DT_RAW_1BPP && r.type != OEPL2_DT_RAW_2BPP) || !r.size || r.size > slot_size || !r.id) {
+  // zlib only where it was announced (two planes), and at least the 4-byte
+  // length and the 2-byte zlib header
+  uint16_t w, h;
+  uint8_t turns, planes;
+  oepl2_ident_picture(&w, &h, &turns, &planes);
+  bool zlib = r.type == OEPL2_DT_ZLIB && planes == 2 && r.size > 6;
+  if((r.type != OEPL2_DT_RAW_1BPP && r.type != OEPL2_DT_RAW_2BPP && !zlib) || !r.size || r.size > slot_size || !r.id) {
     DPRINTF("OEPL2 img: type/size not supported\n");
     S.flags |= OEPL2_CI_XFER_FAIL;
     S.soon = 10;
@@ -598,7 +606,9 @@ static void do_image(const uint8_t* body, uint8_t n)
   memset(&meta, 0, sizeof(meta));
   meta.md5 = r.id;
   meta.size = r.size;
-  meta.image_format = r.type;  // OEPL2 0x20/0x21 = OEPL1 DATATYPE_IMG_RAW_1BPP/2BPP: the same buffer
+  // OEPL2 0x20/0x21 = OEPL1 DATATYPE_IMG_RAW_1BPP/2BPP: the same buffer. OEPL2
+  // zlib is not OEPL1's (no image header): it gets its own value.
+  meta.image_format = zlib ? DATATYPE_IMG_ZLIB_NO_HEADER : r.type;
   meta.image_type = CUSTOM_IMAGE_NOCUSTOM;
   meta.is_valid = false;
   oepl_nvm_write_image_metadata(image_slot, &meta);

@@ -18,7 +18,13 @@ extern "C" {
 // digits, each chip with its own range by convention; zbs243 00xx, 88mz100
 // 01xx, nrf52811 02xx). Proposed for the EFR32xG22: 04xx.
 #ifndef OEPL2_FW_VERSION
-#define OEPL2_FW_VERSION 0x0400
+#define OEPL2_FW_VERSION 0x0401
+#endif
+
+// The largest zlib window the tag inflates (identify TLV 06, third byte;
+// spec/07), as wbits: 12 is a 4 KB window. See oepl2_ident.c.
+#ifndef OEPL2_ZLIB_WBITS
+#define OEPL2_ZLIB_WBITS 12
 #endif
 
 // The build and the OTA image type (identify TLVs 0B and 08, spec/10).

@@ -123,11 +123,22 @@ static void build(void)
   tlv(OEPL2_ID_COLORS, (uint8_t)(1 + 3 * n), b);
 
   // 06: image formats: raw 1bpp (bit 0) or raw 2bpp (bit 1), which the
-  // drawing code shows from flash as they are. No zlib yet: OEPL2's zlib
-  // stream has no image header, OEPL1's (which oepl_drawing.cpp inflates)
-  // does. Without the third byte the coordinator never sends zlib.
-  oepl2_wr16(b, planes == 2 ? 0x02 : 0x01);
-  tlv(OEPL2_ID_FORMATS, 2, b);
+  // drawing code shows from flash as they are; with two planes also zlib
+  // (bit 3), which oepl_drawing.cpp inflates from flash while drawing
+  // (DATATYPE_IMG_ZLIB_NO_HEADER: OEPL2's zlib stream is always both
+  // planes). The third byte is the largest window the coordinator may use,
+  // as wbits: 12, a 4 KB window. Drawing opens one stream per plane, each
+  // with its own window and about 2.6 KB of buffers. Measured on the 2.9"
+  // BWR: the heap peaks at 15.8 KB of its 19.6 KB with a 4 KB window; with
+  // 8 KB it would not fit.
+  if(planes == 2) {
+    oepl2_wr16(b, OEPL2_FMT_RAW2BPP | OEPL2_FMT_ZLIB);
+    b[2] = OEPL2_ZLIB_WBITS;
+    tlv(OEPL2_ID_FORMATS, 3, b);
+  } else {
+    oepl2_wr16(b, OEPL2_FMT_RAW1BPP);
+    tlv(OEPL2_ID_FORMATS, 2, b);
+  }
 
   // 07: transfer limits: 4 KB blocks (shift 12, the size of Steven's image
   // and FWU block writes), parts of up to 88 bytes, bursts of up to 64 parts
