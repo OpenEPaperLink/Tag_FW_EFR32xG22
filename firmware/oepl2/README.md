@@ -29,28 +29,31 @@ Each step was a new picture (flash write plus full refresh), with the supply set
 
 - **The SoC and the flash** kept working at every step.
 - **The panel** needs about 1.95 V or more. Below that its charge pump can't complete a refresh.
-- **Steven's `oepl_display_driver_wait_busy()` waits for BUSY without a real limit**: when its timeout passes it
-  prints a message and keeps waiting. So a refresh that fails hangs the tag. The controller stays stuck after the
+- **Steven's `oepl_display_driver_wait_busy()` used to wait for BUSY without a real limit**: when its timeout passed
+  it printed a message and kept waiting. So a refresh that failed hung the tag. It now gives up after twice its
+  timeout, or 120 s, and the driver carries on. The controller stays stuck after the
   supply comes back too; only a power cut of about 15 s clears it. On a dying coin cell this can happen during a
   refresh, because the refresh draws more current than the guard's measurement with the radio on.
 
 ### The low-battery guard (spec/04 "6. Battery")
 
-This is the nRF52811 tag's guard. The supply is measured at rest and with the receiver on, at boot and every 4 hours,
+This is the nRF52811 tag's guard, with a higher empty limit (2100 mV instead of 2000 mV) because of this panel. The supply is measured at rest and with the receiver on, at boot and every 4 hours,
 and reported in CHECKIN TLVs 10 and 08.
 
 | with the radio on | state (TLV 08) | the tag |
 |---|---|---|
 | 2200 mV or more | 0 normal | everything |
 | below 2200 mV | 1 | refuses firmware updates (the coordinator refuses to queue them) |
-| below 2000 mV, twice | 2 empty | one last check-in that says so, then no radio, display or flash; a look once a day, and a restart at 2200 mV |
+| below 2100 mV, twice | 2 empty | one last check-in that says so, then no radio, display or flash; a look once a day, and a restart at 2200 mV |
 
-Tested from the PPK2: 2959 mV normal; 2084 mV state 1; 1904 mV while running gave the last check-in and then
-silence; 1.95 V at power-on stayed silent from the start, with nothing written. Back at 2.6 V the tag restarted by
+Tested from the PPK2, with the empty limit still at 2000 mV: 2959 mV normal; 2084 mV state 1; 1904 mV while running
+gave the last check-in and then silence; 1.95 V at power-on stayed silent from the start, with nothing written. Back at 2.6 V the tag restarted by
 itself. While empty it sleeps (its PC sits in WFI). At rest, below 2450 mV, the low-battery flag is set, and
 firmware and LED patterns are refused (LED state 3).
 
-The empty limit (2000 mV) is only about 50 mV above where this panel stops refreshing (see above).
+The first empty limit, the nRF tag's 2000 mV, was only about 50 mV above where this panel stops refreshing (see
+above). So it is 2100 mV here. If a refresh still fails, the busy wait gives up after a limit (see "Supply voltage"),
+and the tag keeps working.
 
 ### Other results
 
@@ -80,7 +83,7 @@ otherwise:
 |---|---|---|
 | `BATT_PERIOD_S` | 14400 (4 h) | how often the battery is measured |
 | `EMPTY_SLEEP_MS` | 86400000 (24 h) | how often an empty tag looks at its supply |
-| `LOAD_EMPTY_MV`, `LOAD_UPDATE_MV` | 2000, 2200 | the guard's limits |
+| `LOAD_EMPTY_MV`, `LOAD_UPDATE_MV` | 2100, 2200 | the guard's limits |
 | `OEPL2_FW_VERSION` | see `oepl2_ident.h` | a second version for update tests |
 | `OEPL2_ZLIB_WBITS` | 12 | the zlib window announced |
 

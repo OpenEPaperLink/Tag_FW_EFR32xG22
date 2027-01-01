@@ -70,11 +70,14 @@ static const uint8_t channels[4] = {OEPL2_CHANNEL_A, OEPL2_CHANNEL_B, OEPL2_CHAN
 // nRF52811 tag (main2.cpp): below LOAD_UPDATE_MV no firmware updates (CHECKIN
 // TLV 08 state 1), below LOAD_EMPTY_MV empty (state 2): one last check-in,
 // then no radio, display or flash until LOAD_REVIVE_MV, measured once a day.
+// Empty is 2100 mV here (the nRF tag: 2000): the 2.9" SSD panel stops
+// refreshing below about 1.95 V, and a refresh draws more than this
+// measurement with only the receiver on (firmware/oepl2/README.md).
 #ifndef LOAD_UPDATE_MV
 #define LOAD_UPDATE_MV 2200
 #endif
 #ifndef LOAD_EMPTY_MV
-#define LOAD_EMPTY_MV  2000
+#define LOAD_EMPTY_MV  2100
 #endif
 #define LOAD_REVIVE_MV 2200
 #ifndef EMPTY_SLEEP_MS
