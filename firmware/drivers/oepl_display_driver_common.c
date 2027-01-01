@@ -430,9 +430,16 @@ void oepl_display_driver_wait(size_t timeout_ms)
   cb_after_busy = NULL;
 }
 
+// The longest any busy wait may take, whatever timeout_ms says: a panel that
+// never clears BUSY (a supply too low for its charge pump, a loose flex)
+// would otherwise hang the tag for good. Twice the caller's timeout, and at
+// least this; then the wait gives up and the driver carries on.
+#define BUSY_GIVE_UP_MIN_MS 120000
+
 void oepl_display_driver_wait_busy(size_t timeout_ms, unsigned int expected_pin_state)
 {
   uint32_t start_ticks = sl_sleeptimer_get_tick_count();
+  size_t give_up_ms = timeout_ms * 2 > BUSY_GIVE_UP_MIN_MS ? timeout_ms * 2 : BUSY_GIVE_UP_MIN_MS;
   cb_after_busy = busywait_internal_cb;
   switch(cfg->display->BUSY.port) {
     case gpioPortA:
@@ -452,10 +459,11 @@ void oepl_display_driver_wait_busy(size_t timeout_ms, unsigned int expected_pin_
   GPIO_IntClear(1<<(cfg->display->BUSY.pin));
   GPIO_IntEnable(1<<(cfg->display->BUSY.pin));
 
-  if(timeout_ms) {
+  // Without a timeout of its own the wait still gets a timer: the give-up one
+  {
     sl_status_t status = sl_sleeptimer_restart_timer_ms(
                           &busywait_timer_handle,
-                          timeout_ms,
+                          timeout_ms ? timeout_ms : give_up_ms,
                           busywait_timer_cb,
                           NULL, 0, SL_SLEEPTIMER_NO_HIGH_PRECISION_HF_CLOCKS_REQUIRED_FLAG);
     if(status != SL_STATUS_OK) {
@@ -471,6 +479,11 @@ void oepl_display_driver_wait_busy(size_t timeout_ms, unsigned int expected_pin_
       pinchange_detected = false;
     }
     if(busywait_timer_expired) {
+      uint32_t elapsed_ms = sl_sleeptimer_tick_to_ms(sl_sleeptimer_get_tick_count() - start_ticks);
+      if(elapsed_ms >= give_up_ms) {
+        DPRINTF("Display still busy after %lu ms: giving up\n", (unsigned long)elapsed_ms);
+        break;
+      }
       DPRINTF("Display took longer than expected (>%dms) to clear busy\n", timeout_ms);
       // Avoid printing endless, but keep waiting for signal
       busywait_timer_expired = false;
