@@ -27,6 +27,13 @@ extern "C" {
 #define OEPL2_CHIP  "efr32xg22"
 #define OEPL2_BUILD "OEPL_UNI"
 
+// Where newer firmware for this tag is published (identify TLV 09, spec/10
+// "Where firmware comes from"): this repository's GitHub releases. A
+// coordinator looks there for release files named
+// oepl2-efr32xg22-OEPL_UNI-<VERSION>.bin (or a manifest.json); until such a
+// release exists it finds nothing, and the OEPL1 release files don't match.
+#define OEPL2_OTA_URL "https://github.com/OpenEPaperLink/Tag_FW_EFR32xG22"
+
 /**************************************************************************//**
  * The picture as the coordinator should make it, from Steven's display
  * parameters (spec/07 TLVs 03 and 04): width and height as the user sees it,

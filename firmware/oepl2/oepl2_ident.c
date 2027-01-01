@@ -141,6 +141,10 @@ static void build(void)
   static const char build_name[] = OEPL2_BUILD;
   tlv(OEPL2_ID_OTA_TYPE, sizeof(ota) - 1, ota);
   tlv(OEPL2_ID_BUILD, sizeof(build_name) - 1, build_name);
+  // 09: where to look for newer firmware (the coordinator only takes firmware
+  // for our own OTA type from there, and the user approves the domain first)
+  static const char ota_url[] = OEPL2_OTA_URL;
+  tlv(OEPL2_ID_OTA_URL, sizeof(ota_url) - 1, ota_url);
 
   // 0A: features. Only informational ones for what the hardware has: a
   // button (bit 0), an LED (bit 2), temperature (bit 4) and battery voltage
