@@ -31,7 +31,11 @@ Each step was a new picture (flash write plus full refresh), with the supply set
 - **The panel** needs about 1.95 V or more. Below that its charge pump can't complete a refresh.
 - **Steven's `oepl_display_driver_wait_busy()` used to wait for BUSY without a real limit**: when its timeout passed
   it printed a message and kept waiting. So a refresh that failed hung the tag. It now gives up after twice its
-  timeout, or 120 s, and the driver carries on. The controller stays stuck after the
+  timeout, or 120 s, and the driver carries on. (Not yet confirmed on the tag with a log: in the one test at
+  1.93 V, the tag drew a steady 4.3 mA and sent nothing for the 6 minutes the supply stayed low, then came back and
+  refreshed normally within 30 s of the supply returning.)
+- **A stuck panel at a low supply seems to draw about 4.3 mA without a break.** That would empty a coin cell in days,
+  so the low-battery guard must stop the tag before it gets there. The controller stays stuck after the
   supply comes back too; only a power cut of about 15 s clears it. On a dying coin cell this can happen during a
   refresh, because the refresh draws more current than the guard's measurement with the radio on.
 
@@ -73,6 +77,37 @@ and the tag keeps working.
   and the coordinator sent the file again. Between the transfer and the install, it kept the old firmware, and the
   coordinator noted "not applied". At 0.5, 3.0 and 5.5 s into the bootloader's install (about 6.5 s), the bootloader
   installed again at power-on. The picture stayed each time.
+
+## Energy (PPK2 at 3.0 V, no debugger connected)
+
+Measured on 0401/0402, 2.9" BWR, a 30 s check-in interval, one AP at -40 dBm. A debug probe that has once been
+connected keeps the EFR32's debug logic powered through sleep (milliamps) until a power cut. So measure after a power
+cut, with the SWD cable off.
+
+| what | time | charge | notes |
+|---|---|---|---|
+| asleep | | 2.85 µA | median of the quiet 100 ms blocks |
+| check-in, nothing new | 21 ms | 54 µC | peak 15 mA; mean of about 40 |
+| picture, zlib 1 KB (12 parts) | 0.5 s | 3.3 mC | check-in, transfer, slot erase and write |
+| picture, raw 16 KB (185 parts) | 1.7 s | 9.6 mC | the same; so about 0.42 mC per KB over the air |
+| refresh (full, BWR) | 21 s | 75 mC | 3.5 mA on average, peaks to 100 mA |
+| check-in after a picture | 0.1 s | 0.12 mC | reports it on screen |
+| LED flash, white, level 15, 15 ms | 25 ms | 180 µC | all three LEDs; a pattern of one flash per second costs about 180 µA while it runs |
+| start-up | 42 s | 152 mC | scan, identify, boot screen, the picture again |
+| firmware update, 136 KB | 43 s | 177 mC | transfer (13 s) and the "FWU" screen |
+| ... and the install | 42 s | 154 mC | bootloader, start-up (boot screen) |
+
+Average with nothing to do: 4.62 µA at a 30 s interval (2.85 µA + 54 µC / 30 s). For an estimate:
+
+```
+average_uA = 2.85 + 54 / interval_s + pictures per day x (78 000 + KB per picture x 420) / 86 400
+mAh/year   = average_uA x 8.766
+```
+
+(78 000 µC per picture: the refresh and about 3 mC of fixed cost for the transfer.) Examples, with zlib pictures of
+about 1 KB: a 300 s interval and one picture a day: 3.0 + 0.9 = about 3.9 µA, 34 mAh a year. A 30 s interval and
+ten pictures a day: 4.6 + 9.1 = about 13.7 µA, 120 mAh a year. A CR2450 is rated at about 600 mAh, but gives less under
+the refresh's current peaks and in the cold.
 
 ## Test builds
 
