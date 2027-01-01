@@ -329,6 +329,44 @@ void drawImageWithType(uint32_t addr, uint8_t type, uint32_t filesize) {
             di->checkBounds();
             di->addToList();
         } break;
+        case DATATYPE_IMG_ZLIB_NO_HEADER: {
+            // OEPL2 zlib: the same 4-byte length and zlib stream as
+            // DATATYPE_IMG_ZLIB above, but the stream inflates to the bare
+            // raw 2bpp buffer (as DATATYPE_IMG_RAW_2BPP): no image header,
+            // the panel's own size, and always both planes. So: header
+            // offset 0, size as the raw case, and two streams (one per plane)
+            // as the 2bpp branch above.
+            drawItem *di = new drawItem;
+            decompress **decomp = (decompress **)calloc(sizeof(decompress *) * 2, 1);
+            decomp[0] = new decompress;
+            decomp[1] = new decompress;
+
+            di->type = drawItem::drawType::DRAW_COMPRESSED;
+
+            if (!decomp[0]->openFromFlash(addr, filesize) || !decomp[1]->openFromFlash(addr, filesize)) {
+                printf("DRAW: failed to open\n");
+                delete di;
+                delete decomp[0];
+                delete decomp[1];
+                free(decomp);
+                return;
+            }
+
+            di->imageHeaderOffset = 0;
+            di->addItem((uint8_t *)decomp, effectiveXRes, effectiveYRes);
+
+            di->xpos = 0;
+            di->ypos = 0;
+            di->direction = false;
+            if (di->mirrorH) {
+                di->mirrorH = 0;
+                di->mirrorV = !di->mirrorV;
+            }
+            di->color = 2;
+            di->cleanUp = true;
+            di->checkBounds();
+            di->addToList();
+        } break;
     }
 }
 

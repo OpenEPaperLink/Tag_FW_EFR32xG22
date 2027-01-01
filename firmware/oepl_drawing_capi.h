@@ -20,6 +20,12 @@ extern "C" {
 #define IMAGE_OR 1
 #define IMAGE_REPLACE 0
 
+// OEPL2 zlib picture (OEPL2_Protocol spec/08, data type 0x30), as kept in an
+// image slot's image_format. Not an OEPL1 data type: OEPL1's 0x30
+// (DATATYPE_IMG_ZLIB) inflates to an image header and then the picture,
+// OEPL2's to the bare raw 2bpp buffer. Only ever stored, never sent.
+#define DATATYPE_IMG_ZLIB_NO_HEADER 0x3F
+
 #define DRAW_INVERTED 1
 #define DRAW_NORMAL 0
 
