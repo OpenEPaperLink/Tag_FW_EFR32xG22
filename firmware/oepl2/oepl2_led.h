@@ -38,6 +38,11 @@ void oepl2_led_command(const uint8_t* args, uint8_t len);
 void oepl2_led_user(void);
 /// Stop, with the state to report
 void oepl2_led_stop(uint8_t state);
+
+/// A pattern refused (low battery): stop any, and report state 3 (SAVING) in
+/// the next check-in, also when nothing was running
+void oepl2_led_refuse(void);
+
 /// The state for CHECKIN TLV 0A, and whether it changed since the last call
 /// to oepl2_led_state_sent()
 uint8_t oepl2_led_state(void);

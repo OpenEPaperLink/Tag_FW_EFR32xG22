@@ -798,7 +798,7 @@ static void command(const uint8_t* body, uint8_t n)
       // time(2) flash*n (spec/06 "LED patterns"); identify TLV 11 offers it
       // when the tag has an LED. A low battery refuses a pattern.
       if(S.low_batt) {
-        oepl2_led_stop(OEPL2_LED_SAVING);
+        oepl2_led_refuse();
       } else {
         oepl2_led_command(a, (uint8_t)(n - 11));
       }

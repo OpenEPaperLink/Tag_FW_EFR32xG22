@@ -111,6 +111,15 @@ void oepl2_led_stop(uint8_t s)
   }
 }
 
+void oepl2_led_refuse(void)
+{
+  oepl2_led_stop(OEPL2_LED_SAVING);
+  // Reported even when nothing ran, or the state was 3 already: without it
+  // the coordinator takes the new pattern as running (spec/05 TLV 0A).
+  state = OEPL2_LED_SAVING;
+  state_changed = true;
+}
+
 void oepl2_led_user(void)
 {
   if(count && user_ends) {
