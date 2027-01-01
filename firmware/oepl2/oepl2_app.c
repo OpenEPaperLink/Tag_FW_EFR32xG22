@@ -40,6 +40,7 @@
 
 #include "oepl2_defs.h"
 #include "oepl2_crypto.h"
+#include "oepl2_battery.h"
 #include "oepl2_ident.h"
 #include "oepl2_image.h"
 #include "oepl2_ota.h"
@@ -65,21 +66,8 @@ static const uint8_t channels[4] = {OEPL2_CHANNEL_A, OEPL2_CHANNEL_B, OEPL2_CHAN
 #define NOSIG_S        1800UL           // spec/04 "5.": no check-in for 30 minutes: the no-signal icon
 #define PS_UNPAIRED_S  (24UL * 3600)    // spec/04 "5.": unpaired for 24 h: power-save
 #define PS_NOAP_S      (7UL * 24 * 3600) // spec/04 "5.": paired, no AP for a week: power-save
-#define BATT_LOW_MV    2450             // the low-battery flag (as the nRF tag and OEPL1)
-// The low-battery guard (spec/04 "6. Battery"), with the radio on, as the
-// nRF52811 tag (main2.cpp): below LOAD_UPDATE_MV no firmware updates (CHECKIN
-// TLV 08 state 1), below LOAD_EMPTY_MV empty (state 2): one last check-in,
-// then no radio, display or flash until LOAD_REVIVE_MV, measured once a day.
-// Empty is 2100 mV here (the nRF tag: 2000): the 2.9" SSD panel stops
-// refreshing below about 1.95 V, and a refresh draws more than this
-// measurement with only the receiver on (firmware/oepl2/README.md).
-#ifndef LOAD_UPDATE_MV
-#define LOAD_UPDATE_MV 2200
-#endif
-#ifndef LOAD_EMPTY_MV
-#define LOAD_EMPTY_MV  2100
-#endif
-#define LOAD_REVIVE_MV 2200
+// The battery limits (the low-battery flag at rest, the guard with the radio
+// on) are in oepl2_battery.h, per battery type
 #ifndef EMPTY_SLEEP_MS
 #define EMPTY_SLEEP_MS (24UL * 3600 * 1000)
 #endif
@@ -291,7 +279,7 @@ static void measure(void)
   oepl_hw_get_temperature(&t);
   S.battery = mv;
   S.temp = t;
-  S.low_batt = mv < BATT_LOW_MV;
+  S.low_batt = mv < oepl2_batt_low_mv(oepl2_store_get_batt());
   S.loaded = read_loaded();
   if(S.loaded < LOAD_EMPTY_MV) {  // twice, or it was only a dip
     oepl2_sleep_ms(500);
@@ -854,6 +842,16 @@ static void command(const uint8_t* body, uint8_t n)
       break;
     case OEPL2_CMD_SCAN:
       S.scan_at = up();
+      break;
+    case OEPL2_CMD_BATTERY:
+      // type: the cells the tag runs on (spec/06 "Battery type"): kept in
+      // NVM3 (also through UNPAIR and a new pairing), reported in identify
+      // TLV 19. It changes the low-battery limit, so measure again now (the
+      // next check-in reports it). A type we don't take is ignored.
+      if(n >= 12 && a[0] < OEPL2_BATT_TYPES) {
+        oepl2_store_put_batt(a[0]);
+        S.batt_at = up();
+      }
       break;
     case OEPL2_CMD_LED:
       // time(2) flash*n (spec/06 "LED patterns"); identify TLV 11 offers it

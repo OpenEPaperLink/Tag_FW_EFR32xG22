@@ -62,6 +62,7 @@
 #define OEPL2_CMD_LABEL 0x11  /* op step args: stage and write the infopage's label block (feature LABEL, spec/14) */
 #define OEPL2_CMD_NAME 0x12  /* name(0-20): the tag's own name, printable ASCII; empty clears it (feature NAME) */
 #define OEPL2_CMD_SEGMENTS 0x13  /* id(4) digits(n) icons(2): what a segmented display shows (feature SEGMENTS, identify TLV SEGMENTS) */
+#define OEPL2_CMD_BATTERY 0x14  /* type: the kind of battery (OEPL2_BATT_*), kept by the tag; tags with identify TLV BATTERY */
 #define OEPL2_CMD_BOOT_UPDATE 0x0E  /* replace the bootloader with the one this firmware carries (feature BOOT_UPDATE; identify TLV BOOTLOADER) */
 
 /* redraw_icon (spec/06-commands.md) */
@@ -164,7 +165,13 @@
 #define OEPL2_ID_NAME 0x16  /* max name(0-max): the tag's own name and the most characters it keeps (spec/06) */
 #define OEPL2_ID_SEGMENTS 0x17  /* a segmented display: version digits icons groups, the groups, the icon names (spec/07) */
 #define OEPL2_ID_FW_MAX 0x18  /* size(4): the largest firmware image the tag takes (spec/10) */
+#define OEPL2_ID_BATTERY 0x19  /* current entryLen, then per battery type the tag takes: type capacity(2, mAh) low(2) noUpdate(2) empty(2), mV as the tag measures them (spec/07) */
+#define OEPL2_ID_ENERGY 0x1A  /* perKB(2, uC) image(2, uC) n, then n x mode(1) refresh(2, 0.1 mC): what pictures cost (spec/07) */
 #define OEPL2_ID_BOOTLOADER 0x13  /* state version(2) [lastResult]: state 0 current, 1 an update is possible, 2 unknown bootloader, 3 update unfinished (the stub, no firmware updates); lastResult of the last BOOT_UPDATE */
+
+/* battery_type (spec/06-commands.md) */
+#define OEPL2_BATT_PRIMARY 0  /* cells that are not recharged: alkaline, lithium, coin cells (the default) */
+#define OEPL2_BATT_NIMH 1  /* NiMH cells, 1.2 V each (rechargeable AA/AAA) */
 
 /* format (spec/07-identify.md) */
 #define OEPL2_FMT_RAW1BPP_BIT 0

@@ -8,6 +8,9 @@
  *****************************************************************************/
 #include "oepl2_ident.h"
 
+#include "oepl2_battery.h"
+#include "oepl2_store.h"
+
 #include <stdio.h>
 #include <string.h>
 
@@ -27,7 +30,7 @@ static uint8_t blob_len;
 static void tlv(uint8_t type, uint8_t len, const void* v)
 {
   if((size_t)blob_len + 2 + len > sizeof(blob)) {
-    return;  // can't happen with the TLVs below (about 90 bytes)
+    return;  // can't happen with the TLVs below (about 125 bytes)
   }
   blob[blob_len++] = type;
   blob[blob_len++] = len;
@@ -199,6 +202,45 @@ static void build(void)
       tlv(OEPL2_ID_LED, 3, led);
     }
   }
+
+  // 19: the battery types we take (spec/07, spec/06 "Battery type"): the one
+  // in use and the entry length, then per type: type, capacity in mAh (0:
+  // not known, this firmware doesn't know the cells), the low-battery limit
+  // at rest, and the two limits with the radio on (oepl2_battery.h)
+  uint8_t batt[2 + 9 * OEPL2_BATT_TYPES];
+  batt[0] = oepl2_store_get_batt();
+  batt[1] = 9;
+  for(uint8_t t = 0; t < OEPL2_BATT_TYPES; t++) {
+    uint8_t* e = &batt[2 + 9 * t];
+    e[0] = t;
+    oepl2_wr16(&e[1], 0);
+    oepl2_wr16(&e[3], oepl2_batt_low_mv(t));
+    oepl2_wr16(&e[5], LOAD_UPDATE_MV);
+    oepl2_wr16(&e[7], LOAD_EMPTY_MV);
+  }
+  tlv(OEPL2_ID_BATTERY, sizeof(batt), batt);
+
+  // 12 and 1A: what the tag uses, as measured with a PPK2 at 3.0 V on the 2.9"
+  // BWR tag (firmware/oepl2/README.md "Energy"), so the coordinator can
+  // estimate how long a battery lasts (spec/07 "Energy estimates").
+  // 12: asleep 2.85 uA (as 29 x 0.1 uA), a check-in 54 uC (540 x 0.1 uC)
+  static const uint8_t power[3] = {29, 540 & 0xFF, 540 >> 8};
+  tlv(OEPL2_ID_POWER, 3, power);
+  // 1A: 0.42 mC per KB on air and about 2.8 mC for the rest of a picture
+  // (3.3 mC for 1 KB, 9.6 mC for 16 KB, the check-in's 54 uC taken off); the
+  // refresh only for the panel it was measured on, the 2.9" with a third
+  // colour (384 x 168): 75 mC, mode 0 (this firmware has no refresh modes).
+  // Other panels: no refresh entry (not known), rather than a wrong one.
+  uint8_t energy[8];
+  oepl2_wr16(&energy[0], 420);
+  oepl2_wr16(&energy[2], 2800);
+  energy[4] = 0;
+  if(planes == 2 && ((w == 384 && h == 168) || (w == 168 && h == 384))) {
+    energy[4] = 1;
+    energy[5] = 0;
+    oepl2_wr16(&energy[6], 750);
+  }
+  tlv(OEPL2_ID_ENERGY, (uint8_t)(5 + 3 * energy[4]), energy);
 
   // 18: FW_MAX, the largest firmware file we take: the bootloader's storage
   // slot (236 KB on the Solum tags). The coordinator needs it for a chip it

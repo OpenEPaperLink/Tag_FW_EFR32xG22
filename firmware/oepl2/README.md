@@ -55,6 +55,11 @@ gave the last check-in and then silence; 1.95 V at power-on stayed silent from t
 itself. While empty it sleeps (its PC sits in WFI). At rest, below 2450 mV, the low-battery flag is set, and
 firmware and LED patterns are refused (LED state 3).
 
+**NiMH cells** (battery type 1, the BATTERY command, spec/06 "Battery type"): the low-battery flag is set below 2350 mV
+at rest instead (two NiMH cells give about 2.4 V for most of their charge); the two limits with the radio on stay the
+same. The tag keeps the type in NVM3, also through an unpair, and reports it in identify TLV 19
+(`oepl2_battery.h`).
+
 The first empty limit, the nRF tag's 2000 mV, was only about 50 mV above where this panel stops refreshing (see
 above). So it is 2100 mV here. If a refresh still fails, the busy wait gives up after a limit (see "Supply voltage"),
 and the tag keeps working.
@@ -104,7 +109,9 @@ average_uA = 2.85 + 54 / interval_s + pictures per day x (78 000 + KB per pictur
 mAh/year   = average_uA x 8.766
 ```
 
-(78 000 µC per picture: the refresh and about 3 mC of fixed cost for the transfer.) Examples, with zlib pictures of
+(78 000 µC per picture: the refresh and about 3 mC of fixed cost for the transfer.) The tag sends these figures in
+identify TLV 12 (asleep, a check-in) and TLV 1A (per KB, per picture, the refresh), so a coordinator can make this
+estimate itself; the refresh only on this panel, where it was measured. Examples, with zlib pictures of
 about 1 KB: a 300 s interval and one picture a day: 3.0 + 0.9 = about 3.9 µA, 34 mAh a year. A 30 s interval and
 ten pictures a day: 4.6 + 9.1 = about 13.7 µA, 120 mAh a year. A CR2450 is rated at about 600 mAh, but gives less under
 the refresh's current peaks and in the cold.

@@ -134,6 +134,7 @@ include:
     - {path: oepl2_image.h}
     - {path: oepl2_ota.h}
     - {path: oepl2_led.h}
+    - {path: oepl2_battery.h}
 sdk: {id: gecko_sdk, version: 4.4.1}
 toolchain_settings:
 - {value: debug, option: optimize}

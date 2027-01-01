@@ -48,6 +48,12 @@ bool oepl2_store_put_key(const oepl2_keyrec_t* rec);
 bool oepl2_store_get_code(char code[OEPL2_CODE_CHARS]);
 bool oepl2_store_put_code(const char code[OEPL2_CODE_CHARS]);
 
+/// The battery type (BATTERY command, spec/06 "Battery type"; oepl2_battery.h):
+/// 0 when it was never set. Kept through UNPAIR: forget() leaves it.
+uint8_t oepl2_store_get_batt(void);
+/// Store the battery type. False when it could not be written.
+bool oepl2_store_put_batt(uint8_t t);
+
 /// Forget the pairing: key and code (UNPAIR, a used-up counter, ...).
 /// The epoch stays, as the spec allows: it keeps counting up.
 void oepl2_store_forget(void);

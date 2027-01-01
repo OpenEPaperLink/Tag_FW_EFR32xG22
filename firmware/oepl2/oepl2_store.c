@@ -15,6 +15,7 @@
 #define OEPL2_NVM3_KEY    0x3000  // oepl2_keyrec_t
 #define OEPL2_NVM3_CODE   0x3001  // 16 characters
 #define OEPL2_NVM3_EPOCH  0x3002  // an NVM3 counter object
+#define OEPL2_NVM3_BATT   0x3003  // the battery type, 1 byte; absent: type 0
 
 // The highest epoch that may be handed out. The next one would need epoch
 // 0x10000, which doesn't fit in the counter's top 16 bits (spec/02 "Used up").
@@ -43,6 +44,26 @@ bool oepl2_store_get_code(char code[OEPL2_CODE_CHARS])
 bool oepl2_store_put_code(const char code[OEPL2_CODE_CHARS])
 {
   return nvm3_writeData(nvm3_defaultHandle, OEPL2_NVM3_CODE, code, OEPL2_CODE_CHARS) == ECODE_NVM3_OK;
+}
+
+uint8_t oepl2_store_get_batt(void)
+{
+  uint8_t t;
+  if(nvm3_readData(nvm3_defaultHandle, OEPL2_NVM3_BATT, &t, 1) != ECODE_NVM3_OK) {
+    return 0;  // never set: primary cells
+  }
+  return t;
+}
+
+bool oepl2_store_put_batt(uint8_t t)
+{
+  if(t == oepl2_store_get_batt()) {
+    return true;  // no flash write when nothing changes
+  }
+  if(t == 0) {  // the default: no object at all (as a tag that was never told)
+    return nvm3_deleteObject(nvm3_defaultHandle, OEPL2_NVM3_BATT) == ECODE_NVM3_OK;
+  }
+  return nvm3_writeData(nvm3_defaultHandle, OEPL2_NVM3_BATT, &t, 1) == ECODE_NVM3_OK;
 }
 
 void oepl2_store_forget(void)
