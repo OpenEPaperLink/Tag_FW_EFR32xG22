@@ -145,12 +145,18 @@ static volatile uint32_t wake_events;
 // -----------------------------------------------------------------------------
 //                                    Time
 // -----------------------------------------------------------------------------
-// Seconds since boot, from the 64-bit sleep timer count (no wrap in practice)
-static uint32_t up(void)
+// Milliseconds since boot, from the 64-bit sleep timer count
+static uint64_t up_ms(void)
 {
   uint64_t ms = 0;
   sl_sleeptimer_tick64_to_ms(sl_sleeptimer_get_tick_count64(), &ms);
-  return (uint32_t)(ms / 1000);
+  return ms;
+}
+
+// Seconds since boot (no wrap in practice)
+static uint32_t up(void)
+{
+  return (uint32_t)(up_ms() / 1000);
 }
 
 static bool due(uint32_t at)
@@ -177,16 +183,17 @@ static void gpio_handler(oepl_hw_gpio_channel_t button, oepl_hw_gpio_event_t eve
  * A wake that is not the timer (spec/04 "3. Check in"): report it in TLV 05
  * at a check-in 5 s later. Debounced: wakes during those 5 s don't add
  * check-ins; the first reason (and button) is the one reported.
+ * Returns whether this was a new wake (false: none, or one inside the 5 s).
  * The OEPL1 firmware also showed a stored "button" image here; OEPL2 has no
  * way to deliver such images, so that part has nothing to do.
  *****************************************************************************/
-static void woken(void)
+static bool woken(void)
 {
   static uint32_t burst_until;
   uint32_t ev = wake_events;
   wake_events = 0;
   if(!ev || (int32_t)(up() - burst_until) < 0) {
-    return;
+    return false;
   }
   burst_until = up() + FOLLOW_UP_S;
   if(ev & (WAKE_EV_BUTTON1 | WAKE_EV_BUTTON2 | WAKE_EV_GPIO)) {
@@ -202,17 +209,34 @@ static void woken(void)
   S.soon = FOLLOW_UP_S;
   S.no_ap = 0;
   S.cycles = 0;
+  return true;
 }
 
-// Sleep until the next step, or until a button
+// Sleep until the next step, or until a new wake (a button, the NFC field).
+// A wake that woken() doesn't count (inside the 5 s after the last one: a
+// button's bounce and release, a phone's field switching) sleeps on for the
+// rest of the time: it used to end the sleep, so the next step (a check-in)
+// came at once, one for every such edge.
 static void app_sleep(uint32_t ms)
 {
   DPRINTF("OEPL2: sleep %lu ms\n", (unsigned long)ms);
-  oepl2_sleep_ms_or(ms, &wake_events);
-  if(wake_events) {
-    woken();
-  } else if(!(S.pend & P_WAKE)) {
-    S.wake = WAKE_TIMER;  // a press the AP hasn't heard of yet is kept
+  uint64_t end = up_ms() + ms;
+  for(;;) {
+    oepl2_sleep_ms_or(ms, &wake_events);
+    if(!wake_events) {
+      if(!(S.pend & P_WAKE)) {
+        S.wake = WAKE_TIMER;  // a press the AP hasn't heard of yet is kept
+      }
+      return;
+    }
+    if(woken()) {
+      return;
+    }
+    uint64_t now = up_ms();
+    if(now >= end) {
+      return;
+    }
+    ms = (uint32_t)(end - now);
   }
 }
 
