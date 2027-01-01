@@ -21,3 +21,8 @@ done
 mkdir -p ./ota_files
 THIS_EDITION=$(cat firmware/fwid.bin)
 commander gbl create ./ota_files/upgrade_"$THIS_EDITION"_v"$THIS_VER".ota.bin --app firmware/firmware.s37 --compress lzma --metadata firmware/fwid.bin || exit 1
+
+# OEPL2 (optional for the release): the OEPL2 update file, named and marked as
+# OEPL2 coordinators look for it (OEPL2_Protocol spec/10), and its manifest
+./firmware/oepl2/make_ota.sh firmware/firmware.s37 ./ota_files || exit 1
+python3 ./firmware/oepl2/make_manifest.py ./ota_files/oepl2-*.bin > ./ota_files/manifest.json || exit 1

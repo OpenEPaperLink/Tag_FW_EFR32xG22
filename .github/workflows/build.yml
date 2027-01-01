@@ -98,6 +98,12 @@ jobs:
           fresh "$ota" || fail "$ota was not built"
           cp "$ota" dist/ota/
 
+          # OEPL2: the update file and the manifest OEPL2 coordinators read (spec/10)
+          oepl2=(ota_files/oepl2-efr32xg22-OEPL_UNI-*.bin)
+          [ ${#oepl2[@]} -eq 1 ] && fresh "${oepl2[0]}" || fail "the OEPL2 update file was not built"
+          fresh ota_files/manifest.json || fail "ota_files/manifest.json was not built"
+          cp "${oepl2[0]}" ota_files/manifest.json dist/ota/
+
           {
             echo "### Firmware v${VERSION} (\`${GITHUB_SHA::8}\`)"
             echo
@@ -145,6 +151,9 @@ jobs:
             "dist/full/SOLUM_AUTODETECT_FULL_v${VERSION}.s37"
             "dist/ota/upgrade_OEPL_UNI_v${VERSION}.ota.bin"
           )
+          # OEPL2: the update file and its manifest.json, found by OEPL2
+          # coordinators through the tag's identify TLV 09 (this repository)
+          files+=(dist/ota/oepl2-efr32xg22-OEPL_UNI-*.bin dist/ota/manifest.json)
           for f in "${files[@]}"; do
             [ -f "$f" ] || { echo "::error::Release asset $f missing from build artifact"; exit 1; }
           done
