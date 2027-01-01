@@ -463,11 +463,6 @@ static bool scan(void)
 // id. The newest valid slot of type CUSTOM_IMAGE_NOCUSTOM is the image on
 // the screen.
 
-// Raw 1bpp (black/white panels, identify TLV 06 bit 0). spec/08's data type
-// table and oepl2_defs.h list only 0x21; 0x20 is what the nRF52811 tag
-// (DT_RAW1) and OEPL1 (DATATYPE_IMG_RAW_1BPP) use for it.
-#define OEPL2_DT_RAW_1BPP 0x20
-
 static size_t image_slot;  // the slot being filled by image_sink()
 
 static bool image_sink(size_t offset, const uint8_t* data, size_t len)

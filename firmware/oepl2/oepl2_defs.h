@@ -209,6 +209,7 @@
 #define OEPL2_FEAT_SEGMENTS (1u << 14)
 
 /* datatype (spec/08-images.md) */
+#define OEPL2_DT_RAW_1BPP 0x20  /* raw buffer: the black plane only */
 #define OEPL2_DT_RAW_2BPP 0x21  /* raw buffer: black plane, then accent plane */
 #define OEPL2_DT_ZLIB 0x30  /* rawLen(4), then an RFC 1950 stream of the RAW_2BPP buffer */
 #define OEPL2_DT_G5 0x31  /* 6-byte OEPL header, then both planes as one w x 2h G5 image */
